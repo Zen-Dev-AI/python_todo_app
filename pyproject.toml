@@ -1,0 +1,158 @@
+[project]
+name = "todo-app"
+version = "0.1.0"
+description = "A todo service built to production standards: tasks from an API, documents and GitHub."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "action-items",
+    "alembic>=1.20",
+    "anyio>=4.16",
+    "celery[redis]>=5.7",
+    "fastapi>=0.168",
+    "httpx>=0.29",
+    "opentelemetry-api>=1.46",
+    "opentelemetry-exporter-otlp-proto-http>=1.46",
+    "opentelemetry-instrumentation-celery>=0.67b1",
+    "opentelemetry-instrumentation-fastapi>=0.67b1",
+    "opentelemetry-instrumentation-httpx>=0.67b1",
+    "opentelemetry-instrumentation-logging>=0.67b1",
+    "opentelemetry-instrumentation-sqlalchemy>=0.67b1",
+    "opentelemetry-sdk>=1.46",
+    "psycopg[binary,pool]>=3.3",
+    "pydantic>=2.14",
+    "pydantic-settings>=2.16",
+    "python-multipart>=0.0.34",
+    "redis>=8.2",
+    "sqlalchemy[asyncio]>=2.1",
+    "structlog>=26.1",
+    "tenacity>=9.2",
+    "typer>=0.19",
+    "uvicorn[standard]>=0.56",
+]
+
+[project.optional-dependencies]
+# Only the parse worker needs Docling (it pulls in torch and ML models), so the
+# API image and local dev stay small. Install with `uv sync --extra parsing`.
+# torch and torchvision are listed so the CPU-only index below applies to them.
+parsing = ["docling>=2.158", "torch>=2.9", "torchvision>=0.24"]
+
+[project.scripts]
+todo = "todo_app.entrypoints.cli:app"
+
+[dependency-groups]
+dev = [
+    "asgi-lifespan>=2.1",
+    "coverage[toml]>=7.10",
+    "hypothesis>=6.173",
+    "polyfactory>=3.5",
+    "pre-commit>=4.3",
+    "pytest>=9.2",
+    "respx>=0.23",
+    "ruff>=0.17",
+    "testcontainers[postgres,redis]>=4.15",
+    "time-machine>=3.6",
+    "ty>=1.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+action-items = { workspace = true }
+# Docling needs torch. The default Linux wheels bundle CUDA (several GB of GPU
+# libraries we'd never use); take the CPU-only builds from PyTorch's index.
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+# `uv publish --index testpypi --package action-items` (needs a TestPyPI token).
+[[tool.uv.index]]
+name = "testpypi"
+url = "https://test.pypi.org/simple/"
+publish-url = "https://test.pypi.org/legacy/"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+# --- Ruff -------------------------------------------------------------------
+
+[tool.ruff]
+line-length = 88
+target-version = "py314"
+src = ["src", "packages/action_items/src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "C4", "RUF", "N", "S", "ASYNC",
+    "DTZ", "PT", "PL", "TRY", "PERF", "FURB", "LOG", "G", "T20", "ERA", "ARG",
+]
+ignore = [
+    "PLR0913", # too many arguments: services take explicit dependencies
+    "PLR2004", # magic values in comparisons: fine for HTTP status codes
+    "TRY003",  # long messages in exceptions: domain errors carry context
+    "S101",    # assert: used in tests and for invariants
+    "PLR0917", # positional parameters: FastAPI routes declare one per input
+    "E501",    # line length: the formatter wraps code; long strings stay whole
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PLR2004", "ARG", "PLC0415"]
+"packages/*/tests/**" = ["S", "PLR2004"]
+"migrations/**" = ["ERA"]
+"tools/**" = ["S", "T20"]
+"scripts/**" = ["T20"]
+"loadtest/**" = ["T20"]
+"chaos/**" = ["T20", "E501"]
+"docker/**" = ["T20"]
+"observability/**" = ["T20", "E501"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+# --- ty ---------------------------------------------------------------------
+
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.ty.analysis]
+# Docling is only installed in the worker image (the `parsing` extra).
+allowed-unresolved-imports = ["docling.**", "docling_core.**", "docx"]
+
+[tool.ty.src]
+include = ["src", "packages/action_items/src", "tests", "tools", "observability", "loadtest", "scripts", "docker", "chaos"]
+
+# --- pytest -----------------------------------------------------------------
+
+[tool.pytest]
+minversion = "9.0"
+testpaths = ["tests", "packages/action_items/tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "integration: needs Docker (Postgres / Redis via testcontainers)",
+    "docling: needs the `parsing` extra installed",
+]
+filterwarnings = ["error", "ignore::DeprecationWarning:celery.*", "ignore::DeprecationWarning:kombu.*"]
+
+# --- coverage ---------------------------------------------------------------
+
+[tool.coverage.run]
+branch = true
+source = ["todo_app", "action_items"]
+# Verified end to end against the Compose stack instead (see docs/observability.md).
+omit = ["*/entrypoints/cli.py", "*/todo_app/telemetry.py", "*/parsing/docling_parser.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "\\.\\.\\."]

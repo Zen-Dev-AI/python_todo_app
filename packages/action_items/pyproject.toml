@@ -1,0 +1,17 @@
+[project]
+name = "action-items"
+version = "0.1.0"
+description = "Extract action items (title, assignee, due date) from meeting notes and other plain text or Markdown."
+readme = "README.md"
+requires-python = ">=3.14"
+license = "MIT"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+    "Topic :: Text Processing",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"

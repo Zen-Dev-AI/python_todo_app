@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: todo-app
+    type: file
+    folder: todo-app
+    options:
+      path: /otel-lgtm/todo-dashboards

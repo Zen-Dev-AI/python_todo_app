@@ -1,0 +1,6 @@
+# Keep LF everywhere: files are read inside Linux containers, and shell scripts
+# break with CRLF.
+* text=auto eol=lf
+*.pdf binary
+*.docx binary
+*.png binary

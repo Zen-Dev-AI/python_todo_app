@@ -1,0 +1,9 @@
+# A document that takes longer than the parse time limits: lowered here so a
+# 30-page PDF stands in for a document that makes Docling hang.
+#
+#   docker compose -f compose.yaml -f chaos/compose.slow-parse.yaml up -d worker-parse
+services:
+  worker-parse:
+    environment:
+      TODO_PARSE_SOFT_TIME_LIMIT_S: "4"
+      TODO_PARSE_TIME_LIMIT_S: "8"

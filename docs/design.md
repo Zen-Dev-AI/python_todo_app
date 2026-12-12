@@ -125,8 +125,10 @@ calls a day, 90% reads. 1,000 documents uploaded a day. 50 GitHub repositories s
 - Tasks: 10,000 users × 500 tasks ≈ 5M rows long term, ~1 KB each ≈ **5 GB** with indexes.
   Comfortably one Postgres instance; no partitioning.
 - Connections: API 4 processes × (pool 5 + overflow 5) = 40; parse 2 + sync 4 processes ×
-  pool 2 = 12; beat ~1. **~55 at most**, under Postgres's default `max_connections` of 100.
-  Phase 7 lowers that limit on purpose to cause exhaustion.
+  pool 2 = 12; beat 0 (it only publishes). **~52 at most**, under Postgres's default
+  `max_connections` of 100 (97 for normal users). Phase 7 found the workers were not set up
+  this way and could reach 100 on their own
+  ([postmortem](postmortems/2026-12-db-connection-budget.md)).
 
 ## 4. Data model
 
@@ -152,8 +154,10 @@ erDiagram
         uuid id PK
         text owner_id
         text provider "github"
-        jsonb config "owner, repo"
+        text repo_owner
+        text repo_name
         text etag
+        timestamptz sync_cursor "newest updated_at seen"
         timestamptz last_synced_at
         bool enabled
     }
@@ -169,7 +173,10 @@ erDiagram
         text error_code
         text error_detail
         jsonb stats
+        timestamptz available_at "publish / retry not before"
+        timestamptz lease_expires_at "while running"
         timestamptz created_at
+        timestamptz updated_at
         timestamptz started_at
         timestamptz finished_at
     }
@@ -197,10 +204,14 @@ expires_at` for `POST` retries.
 - `tasks UNIQUE (owner_id, source, external_key) WHERE external_key IS NOT NULL`: what makes
   imports idempotent. `external_key` is `github:<repo_id>:<issue_id>` or
   `document:<sha256>:<item_index>`. A re-run does `INSERT ... ON CONFLICT DO UPDATE`.
-- `tasks (owner_id, status, created_at, id)`: the main list query and its cursor.
+- `tasks (owner_id, id)` and `tasks (owner_id, status, id)`: the list queries and their cursor.
 - `documents UNIQUE (owner_id, sha256)`: uploading the same file twice returns the existing
   document and job instead of parsing it again.
-- `import_jobs (status, created_at)`: for the sweeper.
+- Partial indexes for the sweeper, one per pass: `(available_at) WHERE status = 'pending'`,
+  `(lease_expires_at) WHERE status = 'running'`, `(updated_at) WHERE status = 'queued'`.
+  They stay small: finished jobs, the vast majority, aren't in them.
+- `import_jobs UNIQUE (source_id) WHERE status IN ('pending', 'queued', 'running')`: one
+  active sync per source.
 - `tasks.version`: optimistic locking. `PATCH` requires `If-Match: "<version>"` and the update
   is `... WHERE id = :id AND version = :expected`; zero rows updated → `412`.
 
@@ -228,7 +239,8 @@ Errors use RFC 9457 `application/problem+json` with a stable `type` per domain e
 
 **Cursor pagination, not offset:** `OFFSET 10000` makes Postgres read and throw away 10,000
 rows, and rows shift between pages when tasks are inserted. A cursor (the last row's
-`(created_at, id)`, base64-encoded) is a single index seek and stable.
+`id`, base64url-encoded) is a single index seek and stable. IDs are UUIDv7, so ordering by
+`id` is ordering by creation time, and one column is enough for the cursor.
 
 ## 6. Background jobs
 
@@ -240,18 +252,26 @@ stateDiagram-v2
     pending --> queued: published to Redis
     queued --> running: worker picks it up
     running --> succeeded
-    running --> queued: retryable error, attempts < max
+    pending --> running: worker got the message before "queued" was written
+    running --> pending: retryable error, attempts < max (available_at = now + backoff)
     running --> dead: non-retryable, or attempts = max
-    pending --> queued: sweeper re-publishes (publish failed)
-    running --> queued: sweeper (worker died, lease expired)
+    running --> pending: sweeper (lease expired: the worker died or hung)
+    queued --> queued: sweeper re-publishes (message lost, e.g. Redis restarted)
     succeeded --> [*]
     dead --> [*]
 ```
 
 Every transition is a conditional update, e.g. `UPDATE import_jobs SET status = 'running',
-attempts = attempts + 1, started_at = now() WHERE id = :id AND status = 'queued'`. If it
-updates zero rows, another worker already has the job (a duplicate delivery), and this one
-exits without doing anything.
+attempts = attempts + 1, lease_expires_at = :until WHERE id = :id AND status IN ('pending',
+'queued')`. If it updates zero rows, another worker already has the job (a duplicate
+delivery), and this one exits without doing anything. `pending` is claimable because the
+worker can receive the message before the API has marked the job `queued`; the trace in
+[observability.md](observability.md) shows exactly that.
+
+Retries don't go through Celery's retry mechanism. A retryable failure puts the job back to
+`pending` with `available_at` in the future (exponential backoff with full jitter), and the
+sweeper publishes it when that time comes. Attempts are counted in Postgres, so they survive
+worker crashes.
 
 ### Enqueueing: commit first, then publish
 
@@ -260,10 +280,20 @@ Publishing inside the transaction would be wrong: the worker could receive the m
 the commit and not find the row.
 
 The gap: if the process dies, or Redis is down, between the commit and the publish, the job
-stays `pending` forever. The **sweeper** (a beat task every minute) closes that gap: it
-re-publishes jobs `pending` for more than a minute, and requeues `running` jobs whose
-`started_at` is older than the hard time limit (the worker died). This is a lighter version of
-the transactional outbox pattern; the job table *is* the outbox.
+stays `pending` forever. The **sweeper** (a beat task every 30 seconds) closes that gap. It
+does three things:
+
+1. `running` jobs whose `lease_expires_at` has passed (the worker died or hung) go back to
+   `pending`, or to `dead` when out of attempts.
+2. `pending` jobs whose `available_at` has passed (30 s publish grace, or a retry's backoff)
+   are published.
+3. `queued` jobs nobody claimed for 10 minutes are published again: their message was lost.
+   This one was added after the Redis chaos test
+   ([postmortem](postmortems/2026-12-redis-restart-lost-jobs.md)).
+
+The sweeper locks the rows it works on with `FOR UPDATE SKIP LOCKED`, so two sweepers can run
+at once without publishing the same job twice. This is a lighter version of the
+transactional outbox pattern; the job table *is* the outbox.
 
 ### Celery settings that matter
 
@@ -300,18 +330,26 @@ replace it later.
 ### GitHub sync flow
 
 1. Beat runs `enqueue_due_syncs` every minute: for each enabled source whose
-   `last_synced_at` is older than 15 minutes and with no job running, create a job and
-   publish it to `sync`.
-2. Worker: `GET /repos/{owner}/{repo}/issues?state=all&since=<last_synced_at>&per_page=100`
-   with `If-None-Match: <etag>`. `304` → nothing to do. Otherwise follow `Link` headers for
-   pagination; skip entries that are pull requests (the issues API returns both).
-3. Upsert tasks by `external_key`; closed issue → task `done`.
-4. Save the new ETag and `last_synced_at` in the same transaction as the upserts.
+   `last_synced_at` is older than 15 minutes and with no active job, create a job and
+   publish it to `sync`. A partial unique index (`source_id WHERE status IN ('pending',
+   'queued', 'running')`) makes "one active sync per source" a database rule, not a race.
+2. Worker: `GET /repos/{owner}/{repo}/issues?state=all&sort=updated&direction=asc&since=<cursor>
+   &per_page=100` with `If-None-Match: <etag>`. `304` → nothing to do. The cursor is the
+   newest `updated_at` seen, from GitHub's own clock (not ours, so clock skew can't skip
+   issues). Pull requests (the issues API returns both) are skipped.
+3. Upsert tasks by `external_key`; closed issue → task `done`. Unchanged rows aren't
+   rewritten (`ON CONFLICT ... DO UPDATE ... WHERE ... IS DISTINCT FROM`).
+4. Save the new ETag and cursor in the same transaction as the upserts.
 
-Several sources are synced concurrently inside one task run with `asyncio.TaskGroup`, limited
-by an `asyncio.Semaphore` and bounded by `asyncio.timeout`. Retries (tenacity) on connection
-errors, `5xx` and `429`; on `403` with `x-ratelimit-remaining: 0`, wait until
-`x-ratelimit-reset` instead of retrying blindly.
+One job syncs one repository. Inside it, page 1 tells us the last page (`Link` header), and
+pages 2..N are fetched concurrently with `asyncio.TaskGroup`, limited by an
+`asyncio.Semaphore` and bounded by `asyncio.timeout`. Retries (tenacity, exponential backoff
+with jitter) on connection errors and `5xx`; on `403`/`429` with `x-ratelimit-remaining: 0`
+the job is rescheduled for `x-ratelimit-reset` instead of retrying blindly.
+
+`since` is inclusive, so the sync after a change re-fetches the newest issue once (an
+unchanged row, so no write); the one after that is a `304`. The ETag belongs to the URL,
+which includes `since`.
 
 ### Async in Celery
 
@@ -329,13 +367,13 @@ worker process (prefork pool: one task per process, so blocking is fine there).
 | Failure | What happens | Mitigation | Break-it scenario |
 | --- | --- | --- | --- |
 | Redis down when the API publishes | Publish raises after the commit | Catch it, return `202` anyway with the job `pending`; the sweeper publishes when Redis is back. `/readyz` reports not-ready | ✔ |
-| Redis down while workers run | Workers lose the broker connection | Celery reconnects; unacked tasks are redelivered | ✔ |
-| Worker killed mid-task (OOM, deploy) | Task never acked | `acks_late` + `reject_on_worker_lost` redeliver it; conditional state update + upserts make the rerun safe | ✔ |
-| Poison document (hangs or crashes the parser) | Redelivered forever | Time limits; `attempts` counted in Postgres (survives crashes, unlike Celery's in-memory retry count); at `max_attempts` → `dead` | ✔ |
+| Redis down while workers run | Workers lose the broker connection; without persistence, waiting messages are gone | Celery reconnects; running tasks finish and record their result in Postgres; the sweeper republishes jobs `queued` for 10 minutes ([postmortem](postmortems/2026-12-redis-restart-lost-jobs.md)) | ✔ |
+| Worker killed mid-task (OOM, deploy) | Task never acked | `acks_late` + `reject_on_worker_lost` redeliver it at once; a redelivered message takes over the `running` job (attempts still counted); upserts make the rerun safe ([postmortem](postmortems/2026-12-worker-oom-slow-recovery.md)) | ✔ |
+| Poison document (hangs or crashes the parser) | Redelivered forever | Time limits (timeouts found even when Docling wraps them); `attempts` counted in Postgres (survives crashes, unlike Celery's in-memory retry count); at `max_attempts` → `dead`; unparseable files are `dead` on the first try ([postmortem](postmortems/2026-12-parse-timeout-misclassified.md)) | ✔ |
 | Duplicate delivery | Same job runs twice | Conditional `queued → running` claim; upserts on `external_key` | — |
-| GitHub slow or failing | Sync tasks hang or error | httpx timeouts, tenacity backoff with jitter, `asyncio.timeout` per repo, soft time limit; one failing repo doesn't fail the others (`except*` over the task group) | ✔ |
+| GitHub slow or failing | Sync tasks hang or error | httpx timeouts, tenacity backoff with jitter, `asyncio.timeout` per sync, soft time limit; one job per repository, so one failing repo doesn't affect the others; a failed source waits a full interval before the next try ([postmortem](postmortems/2026-12-github-outage-retry-storm.md)) | ✔ |
 | GitHub rate limit | `403` / `429` | Honour `x-ratelimit-reset` / `Retry-After`; ETags keep steady-state usage near zero | — |
-| DB connection exhaustion | Requests wait on the pool, then time out | Bounded pool sizes, `pool_timeout` → `503` with `Retry-After` instead of hanging; connection budget in section 3 | ✔ |
+| DB connection exhaustion | Requests wait on the pool, then time out | Bounded pool sizes, `pool_timeout` → `503` with `Retry-After` instead of hanging; connection budget in section 3, set in `compose.yaml` ([postmortem](postmortems/2026-12-db-connection-budget.md)) | ✔ |
 | Postgres down | Everything that writes fails | `/readyz` fails; API returns `503`; workers' tasks fail and retry with backoff | — |
 | Huge or malicious upload | Memory, disk, zip bomb in a DOCX | Streamed upload with 20 MB cap; file-type sniffing; parse time and memory limits | — |
 | Slow client upload | Holds an API worker | Async API: an upload in progress doesn't block other requests | — |
@@ -346,11 +384,11 @@ worker process (prefork pool: one task per process, so blocking is fine there).
 | --- | --- | --- |
 | Celery + Redis | The industry default; learning its sharp edges is the point | Native async (Taskiq), transactional enqueue (Procrastinate), a dead-letter queue (Dramatiq) |
 | Job state in Postgres, no result backend | One source of truth the API can read even when Redis is down | Celery's built-in result API |
-| Commit, then publish, plus a sweeper | Simple, and the job table doubles as the outbox | Up to a minute's delay when a publish fails |
+| Commit, then publish, plus a sweeper | Simple, and the job table doubles as the outbox | ~30 s delay when a publish fails; 10 minutes when a message is lost after publishing |
 | Async API, sync Celery tasks over an `asyncio.Runner` | One async code path for services and repositories | Some glue code; must take care with event-loop-bound resources |
 | psycopg 3 for everything | One driver, both sync (Alembic) and async (app) | asyncpg is somewhat faster |
 | Two queues, two worker services | Parsing (CPU, memory heavy) can't starve syncs | One more process to run |
-| Docling, full install | Best layout quality on PDFs and DOCX | Multi-GB worker image, slow start, ~2–3 GB per process |
+| Docling, full install | Best layout quality on PDFs and DOCX | 3.9 GB worker image, ~4.5 s model load per process, ~1.4 GB per process (measured) |
 | Rule-based extraction behind a `Protocol` | Deterministic, free, testable; swap in an LLM later | Misses action items written as free-form prose |
 | UUIDv7 keys | Safe to expose, generated in the app, index-friendly | 16 bytes vs 8 for `bigint` |
 | Cursor pagination | Constant cost per page, stable while rows are added | No "jump to page 50" |

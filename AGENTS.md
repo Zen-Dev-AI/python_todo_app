@@ -1,0 +1,42 @@
+# AGENTS.md
+
+Rules for working in this repo (people and coding agents). The design is in
+[docs/design.md](docs/design.md), the phases in [docs/plan.md](docs/plan.md).
+
+## Commands
+
+```sh
+uv sync                                  # install (dev tools included)
+uv run scripts/check.py                  # everything: format, lint, types, tests, coverage
+uv run scripts/check.py --fast           # without integration tests (no Docker needed)
+uv run pytest -m "not integration"       # unit tests only
+docker compose up -d --build             # the whole system; API on :8000, Grafana on :3000
+docker compose run --rm migrate          # apply migrations
+uv run alembic revision --autogenerate -m "..."   # new migration (Compose Postgres running)
+```
+
+Before finishing a change, `uv run scripts/check.py` must pass. Integration
+tests start their own Postgres and Redis with testcontainers (Docker needed).
+
+## Layout
+
+- `src/todo_app/domain`: entities and errors. No framework imports.
+- `src/todo_app/services`: use cases. Depend only on `services/ports.py`.
+- `src/todo_app/adapters`: Postgres, Redis/Celery, files, Docling, GitHub.
+- `src/todo_app/entrypoints`: FastAPI app, Celery worker, Typer CLI. Thin.
+- `packages/action_items`: the extraction library (its own package).
+- `migrations/`: Alembic. `tools/fake_github`: GitHub stand-in.
+- `loadtest/`: k6. `chaos/`: fault-injection setup. `docs/`: design, results, postmortems.
+
+## Rules
+
+- Python 3.14, uv only. Ruff formats and lints; ty type-checks (strict enough
+  that `# type: ignore` needs a reason).
+- Services take a `UnitOfWork` and ports, never a session or a client.
+- Anything a job does must be safe to run twice (claims, upserts on
+  `external_key`).
+- Schema changes go through an Alembic migration; `test_models_match_migrations`
+  fails if the models and migrations drift.
+- Settings come from `TODO_*` environment variables only (`config.py`).
+- Log with structlog, as events with fields: `log.info("job_failed", job_id=...)`.
+- Ask before committing or pushing.

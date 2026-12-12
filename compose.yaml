@@ -1,0 +1,182 @@
+# The whole system locally:   docker compose up -d --build
+#
+#   api            FastAPI on :8000
+#   worker-parse   Celery, queue "parse" (Docling)
+#   worker-sync    Celery, queue "sync" (GitHub, sweeper, scheduler tasks)
+#   beat           Celery beat: the schedule (exactly one)
+#   migrate        runs once before the others start
+#   postgres, redis, otel-lgtm (Grafana on :3000), fake-github
+#
+# CPU and memory limits are set on purpose: they make load tests repeatable and
+# let us cause (and see) resource exhaustion.
+
+name: todo
+
+x-app-env: &app-env
+  TODO_ENV: dev
+  TODO_DATABASE_URL: postgresql+psycopg://todo:todo@postgres:5432/todo
+  TODO_REDIS_URL: redis://redis:6379/0
+  TODO_STORAGE_DIR: /data/uploads
+  TODO_GITHUB_API_URL: ${TODO_GITHUB_API_URL:-http://fake-github:9000}
+  TODO_GITHUB_TOKEN: ${TODO_GITHUB_TOKEN:-}
+  TODO_OTEL_ENABLED: "true"
+  TODO_OTEL_ENDPOINT: http://otel-lgtm:4318
+  # 1.0 keeps every trace, which is what you want while learning. Under load
+  # tests try 0.1: see docs/load-test.md for what spans cost.
+  TODO_OTEL_TRACE_SAMPLE_RATIO: ${TODO_OTEL_TRACE_SAMPLE_RATIO:-1.0}
+  TODO_LOG_LEVEL: INFO
+
+# Connection budget (docs/postmortems/2026-12-db-connection-budget.md). The sum
+# of every pool's maximum must stay under max_connections minus the slots
+# reserved for admins:
+#   api          4 processes x (5 + 5 overflow) = 40
+#   worker-parse 2 processes x (2 + 0)          =  4
+#   worker-sync  4 processes x (2 + 0)          =  8
+#   total 52  <  100 - 3 reserved
+# A worker process runs one task at a time, which never needs more than one
+# connection at once; the second is slack.
+x-worker-pool: &worker-pool
+  TODO_DB_POOL_SIZE: "2"
+  TODO_DB_MAX_OVERFLOW: "0"
+
+x-depends: &depends
+  postgres: { condition: service_healthy }
+  redis: { condition: service_healthy }
+  migrate: { condition: service_completed_successfully }
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: todo
+      POSTGRES_PASSWORD: todo
+      POSTGRES_DB: todo
+    command:
+      - postgres
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-100}
+      - -c
+      - shared_buffers=256MB
+    # 5434 on the host: a local Postgres often already has 5432.
+    ports: ["${PG_HOST_PORT:-5434}:5432"]
+    volumes: [postgres:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U todo -d todo"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 1g }
+
+  redis:
+    image: redis:8
+    # No persistence: a restart loses queued messages. Deliberate, to match a
+    # cache-style Redis (and to find out what that breaks; see docs/postmortems).
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["${REDIS_HOST_PORT:-6380}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 256m }
+
+  otel-lgtm:
+    # Grafana + Loki (logs) + Tempo (traces) + Prometheus (metrics) + an
+    # OpenTelemetry collector, in one container. Grafana: http://localhost:3000
+    image: grafana/otel-lgtm:latest
+    ports: ["3000:3000", "4318:4318"]
+    volumes:
+      - ./observability/dashboards:/otel-lgtm/todo-dashboards:ro
+      - ./observability/grafana-dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/todo.yaml:ro
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 2g }
+
+  migrate:
+    build: { context: ., dockerfile: docker/Dockerfile, target: api }
+    image: todo-api:dev
+    command: ["todo", "migrate"]
+    environment: *app-env
+    healthcheck: { disable: true }
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    image: todo-api:dev
+    environment:
+      <<: *app-env
+      TODO_SERVICE_NAME: todo-api
+    ports: ["8000:8000"]
+    volumes: [uploads:/data/uploads]
+    depends_on: *depends
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 1g }
+
+  worker-parse:
+    build: { context: ., dockerfile: docker/Dockerfile, target: worker }
+    image: todo-worker:dev
+    environment:
+      <<: [*app-env, *worker-pool]
+      TODO_SERVICE_NAME: todo-worker-parse
+      TODO_WORKER_PRELOAD_PARSER: "true"
+    volumes: [uploads:/data/uploads]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A todo_app.entrypoints.worker inspect ping -d celery@$$HOSTNAME --timeout 5 >/dev/null"]
+      interval: 30s
+      timeout: 15s
+      start_period: 30s
+    depends_on: *depends
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 6g }
+
+  worker-sync:
+    image: todo-api:dev
+    command: ["celery", "-A", "todo_app.entrypoints.worker", "worker", "-Q", "sync",
+              "--concurrency", "4", "--loglevel", "INFO"]
+    environment:
+      <<: [*app-env, *worker-pool]
+      TODO_SERVICE_NAME: todo-worker-sync
+    volumes: [uploads:/data/uploads]
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A todo_app.entrypoints.worker inspect ping -d celery@$$HOSTNAME --timeout 5 >/dev/null"]
+      interval: 30s
+      timeout: 15s
+      start_period: 30s
+    depends_on: *depends
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 1g }
+
+  beat:
+    image: todo-api:dev
+    command: ["celery", "-A", "todo_app.entrypoints.worker", "beat", "--loglevel", "INFO",
+              "--schedule", "/tmp/celerybeat-schedule"]
+    environment:
+      <<: *app-env
+      TODO_SERVICE_NAME: todo-beat
+    healthcheck: { disable: true }
+    depends_on: *depends
+
+  fake-github:
+    # A stand-in for api.github.com: deterministic issues, ETags, pagination
+    # and rate-limit headers, with knobs for latency and errors. See tools/.
+    image: todo-api:dev
+    command: ["uvicorn", "tools.fake_github.app:app", "--host", "0.0.0.0", "--port", "9000"]
+    working_dir: /app
+    environment:
+      PYTHONPATH: /app
+    volumes: ["./tools:/app/tools:ro"]
+    ports: ["9000:9000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/_admin/stats', timeout=2)"]
+      interval: 10s
+
+volumes:
+  postgres:
+  uploads:

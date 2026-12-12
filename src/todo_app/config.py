@@ -1,0 +1,80 @@
+"""Settings, read once from the environment.
+
+Every process (API, workers, beat, CLI) is configured only through environment
+variables prefixed with ``TODO_``, so the same image runs anywhere: Compose,
+ECS or Kubernetes. A local ``.env`` file is read too, for convenience.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings. Field names map to ``TODO_<NAME>`` variables."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="TODO_",
+        env_file=".env",
+        extra="ignore",
+        frozen=True,
+    )
+
+    env: Literal["dev", "test", "prod"] = "dev"
+    service_name: str = "todo-api"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_json: bool = True
+
+    # Postgres. One URL for the async app and the sync Alembic / CLI code:
+    # psycopg 3 supports both.
+    database_url: str = "postgresql+psycopg://todo:todo@localhost:5434/todo"
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=5, ge=0)
+    db_pool_timeout_s: float = Field(default=5.0, gt=0)
+    db_statement_timeout_ms: int = Field(default=10_000, gt=0)
+
+    # Redis (Celery broker).
+    redis_url: str = "redis://localhost:6380/0"
+    broker_publish_timeout_s: float = Field(default=2.0, gt=0)
+
+    # Uploads.
+    storage_dir: Path = Path("data/uploads")
+    max_upload_bytes: int = Field(default=20 * 1024 * 1024, gt=0)
+
+    # Jobs.
+    job_max_attempts: int = Field(default=3, ge=1)
+    job_publish_grace_s: int = Field(default=30, ge=0)
+    # Parse workers load Docling's models when each process starts, so the
+    # parse time limit measures parsing, not model loading.
+    worker_preload_parser: bool = False
+    # A job "queued" this long without being claimed is published again: its
+    # message was probably lost (Redis restarted without persistence).
+    job_requeue_after_s: int = Field(default=600, ge=60)
+    parse_soft_time_limit_s: int = 300
+    parse_time_limit_s: int = 360
+    sync_soft_time_limit_s: int = 120
+    sync_time_limit_s: int = 150
+
+    # GitHub sync.
+    github_api_url: str = "https://api.github.com"
+    github_token: SecretStr | None = None
+    github_timeout_s: float = Field(default=10.0, gt=0)
+    github_sync_timeout_s: float = Field(default=90.0, gt=0)
+    github_page_concurrency: int = Field(default=4, ge=1)
+    sync_interval_minutes: int = Field(default=15, ge=1)
+
+    # OpenTelemetry.
+    otel_enabled: bool = False
+    otel_endpoint: str = "http://localhost:4318"
+    # Share of traces kept, decided at the root span and followed by every
+    # service in the trace. Spans cost API CPU (see docs/load-test.md).
+    otel_trace_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the process-wide settings, read from the environment on first use."""
+    return Settings()

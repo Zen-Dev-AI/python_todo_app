@@ -1,0 +1,9 @@
+# Worker OOM: the parse worker gets less memory than one Docling process
+# needs, so the kernel kills the child mid-task.
+#
+#   docker compose -f compose.yaml -f chaos/compose.oom.yaml up -d worker-parse
+services:
+  worker-parse:
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 600m }

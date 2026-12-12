@@ -1,0 +1,345 @@
+"""Job lifecycle against real Postgres: claims, retries, the sweeper."""
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import pytest
+import time_machine
+
+from tests.conftest import chunks_of
+from tests.fakes import FakePublisher, MemoryStorage, TextParser
+from todo_app.adapters.db.session import SqlUnitOfWorkFactory
+from todo_app.adapters.parsing.extractor import RuleBasedExtractor
+from todo_app.domain.errors import DocumentParseError
+from todo_app.domain.models import ImportJob, JobKind, JobStatus, TaskSource
+from todo_app.services import documents, jobs
+from todo_app.services.ports import TaskFilter
+
+pytestmark = pytest.mark.anyio
+
+NOTES = b"""# Weekly sync
+
+Attendees: Dana, Sam
+
+## Action items
+- Dana to send the deck by Friday
+- [ ] Book the venue (owner: Sam)
+- [x] Already done
+TODO: renew the TLS certificate by 2026-12-20
+"""
+
+LIMITS = documents.UploadLimits(
+    max_bytes=1_000_000, max_attempts=3, publish_grace=timedelta(seconds=30)
+)
+LEASE = timedelta(minutes=5)
+
+
+async def submit(
+    uow_factory: SqlUnitOfWorkFactory,
+    storage: MemoryStorage,
+    publisher: FakePublisher,
+    data: bytes = NOTES,
+    owner: str = "alice",
+) -> documents.Submission:
+    return await documents.submit_document(
+        uow_factory,
+        storage,
+        publisher,
+        owner_id=owner,
+        filename="notes.md",
+        chunks=chunks_of(data),
+        limits=LIMITS,
+    )
+
+
+async def job(uow_factory: SqlUnitOfWorkFactory, job_id: UUID) -> ImportJob:
+    async with uow_factory() as uow:
+        found = await uow.jobs.get_any(job_id)
+    assert found is not None
+    return found
+
+
+async def test_submit_stores_and_publishes(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+
+    assert result.created
+    assert result.job is not None
+    assert [j.id for j in publisher.published] == [result.job.id]
+    assert storage.files == {result.document.storage_key: NOTES}
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.QUEUED
+
+
+async def test_same_file_twice_is_parsed_once(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    first = await submit(uow_factory, storage, publisher)
+    second = await submit(uow_factory, storage, publisher)
+    other_owner = await submit(uow_factory, storage, publisher, owner="bob")
+
+    assert not second.created
+    assert second.document.id == first.document.id
+    assert other_owner.created
+    assert len(publisher.published) == 2
+    assert len(storage.files) == 2  # no leftover temp files
+
+
+async def test_concurrent_identical_uploads_create_one_document(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    results = await asyncio.gather(
+        *(submit(uow_factory, storage, publisher) for _ in range(5))
+    )
+    assert sum(r.created for r in results) == 1
+    assert len({r.document.id for r in results}) == 1
+
+
+async def test_broker_down_leaves_job_pending_until_the_sweeper(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    publisher.down = True
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.PENDING
+
+    # Before the grace period: the sweeper leaves it alone (the API's own
+    # publish may still be in flight).
+    publisher.down = False
+    assert (await jobs.sweep(uow_factory, publisher)).published == 0
+
+    later = datetime.now(UTC) + timedelta(seconds=31)
+    assert (await jobs.sweep(uow_factory, publisher, now=later)).published == 1
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.QUEUED
+
+
+async def test_sweeper_requeues_jobs_whose_message_was_lost(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    """Redis restarted without persistence: the job is "queued" in Postgres
+    but its message is gone. Found in chaos testing (docs/postmortems)."""
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.QUEUED
+    publisher.published.clear()  # the message is lost
+
+    soon = datetime.now(UTC) + timedelta(minutes=5)
+    assert (await jobs.sweep(uow_factory, publisher, now=soon)).requeued == 0
+
+    later = datetime.now(UTC) + timedelta(minutes=11)
+    assert (await jobs.sweep(uow_factory, publisher, now=later)).requeued == 1
+    assert [j.id for j in publisher.published] == [result.job.id]
+    # Its clock restarted (updated_at is the database's now()): a sweep in
+    # five minutes leaves it alone.
+    soon = datetime.now(UTC) + timedelta(minutes=5)
+    assert (await jobs.sweep(uow_factory, publisher, now=soon)).requeued == 0
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.QUEUED
+
+
+async def test_parse_creates_tasks_and_is_idempotent(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+
+    claimed = await documents.start_parse(
+        uow_factory, storage, result.job.id, lease=LEASE
+    )
+    assert claimed is not None
+    tasks = documents.extract_tasks(claimed, TextParser(), RuleBasedExtractor())
+    stats = await documents.finish_parse(uow_factory, claimed, tasks)
+
+    assert stats == {"items": 3, "created": 3, "updated": 0}
+    async with uow_factory() as uow:
+        saved = await uow.tasks.page(
+            "alice", TaskFilter(source=TaskSource.DOCUMENT), limit=10, after=None
+        )
+    by_title = {t.title: t for t in saved}
+    assert set(by_title) == {
+        "Send the deck",
+        "Book the venue",
+        "Renew the TLS certificate",
+    }
+    assert by_title["Send the deck"].description is not None
+    assert "Assignee: Dana" in by_title["Send the deck"].description
+    assert by_title["Renew the TLS certificate"].due_at == datetime(
+        2026, 12, 20, 17, tzinfo=UTC
+    )
+
+    # Running the same job's work again (a duplicate delivery that got past
+    # the claim) upserts: nothing new.
+    async with uow_factory() as uow:
+        stats_again = await uow.tasks.upsert_external(tasks)
+        await uow.commit()
+    assert (stats_again.created, stats_again.updated, stats_again.unchanged) == (
+        0,
+        0,
+        3,
+    )
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.SUCCEEDED
+
+
+async def test_only_one_worker_claims_a_job(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+
+    claims = await asyncio.gather(
+        *(jobs.claim(uow_factory, result.job.id, lease=LEASE) for _ in range(8))
+    )
+
+    winners = [c for c in claims if c is not None]
+    assert len(winners) == 1
+    assert winners[0].attempts == 1
+    assert winners[0].status == JobStatus.RUNNING
+
+
+async def test_retryable_failure_then_dead(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    job_id = result.job.id
+
+    outcomes = []
+    for attempt in range(1, 4):
+        claimed = await jobs.claim(uow_factory, job_id, lease=LEASE)
+        assert claimed is not None, f"attempt {attempt} not claimable"
+        outcomes.append(
+            await jobs.fail(
+                uow_factory, claimed, error_code="boom", detail="boom", retryable=True
+            )
+        )
+        current = await job(uow_factory, job_id)
+        if current.status == JobStatus.PENDING:
+            assert current.available_at > datetime.now(UTC)
+            # Make it due, as the sweeper would after the backoff.
+            async with uow_factory() as uow:
+                await uow.jobs.mark_queued(job_id)
+                await uow.commit()
+
+    assert outcomes == [JobStatus.PENDING, JobStatus.PENDING, JobStatus.DEAD]
+    final = await job(uow_factory, job_id)
+    assert (final.status, final.attempts, final.error_code) == (
+        JobStatus.DEAD,
+        3,
+        "boom",
+    )
+
+
+async def test_non_retryable_failure_is_dead_at_once(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    claimed = await documents.start_parse(
+        uow_factory, storage, result.job.id, lease=LEASE
+    )
+    assert claimed is not None
+    with pytest.raises(DocumentParseError):
+        documents.extract_tasks(
+            claimed,
+            TextParser(fail_with=DocumentParseError("bad")),
+            RuleBasedExtractor(),
+        )
+    await jobs.fail(
+        uow_factory,
+        claimed.job,
+        error_code="document_parse_failed",
+        detail="bad",
+        retryable=False,
+    )
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.DEAD
+
+
+async def test_sweeper_releases_expired_leases_then_kills(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    """A worker that dies mid-job (OOM, crash) never reports back. Its lease
+    expires; the sweeper retries the job, and after max attempts gives up."""
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    job_id = result.job.id
+
+    now = datetime.now(UTC)
+    for attempt in range(1, 4):
+        claimed = await jobs.claim(uow_factory, job_id, lease=LEASE)
+        assert claimed is not None
+        now += LEASE + timedelta(seconds=1)  # the worker "died"; time passes
+        swept = await jobs.sweep(uow_factory, publisher, now=now)
+        assert swept.released == 1
+        state = await job(uow_factory, job_id)
+        if attempt < 3:
+            assert state.status == JobStatus.PENDING
+            now += timedelta(seconds=10)
+            assert (await jobs.sweep(uow_factory, publisher, now=now)).published == 1
+        else:
+            assert state.status == JobStatus.DEAD
+            assert state.error_code == "worker_lost"
+
+
+async def test_redelivered_message_takes_over_until_attempts_run_out(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    """The worker was OOM-killed: Celery redelivers the message at once. The job
+    still says "running", but the redelivery proves its holder is gone, so the
+    new delivery takes over instead of waiting for the lease (found in chaos
+    testing: docs/postmortems)."""
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    job_id = result.job.id
+
+    first = await jobs.claim(uow_factory, job_id, lease=LEASE)
+    assert first is not None
+    assert first.attempts == 1
+    # A plain duplicate of the message must not take the job.
+    assert await jobs.claim(uow_factory, job_id, lease=LEASE) is None
+
+    for attempt in (2, 3):
+        taken = await jobs.claim(uow_factory, job_id, lease=LEASE, redelivered=True)
+        assert taken is not None
+        assert taken.attempts == attempt
+
+    # The third attempt died too: no fourth, the job is dead.
+    assert await jobs.claim(uow_factory, job_id, lease=LEASE, redelivered=True) is None
+    state = await job(uow_factory, job_id)
+    assert state.status == JobStatus.DEAD
+    assert state.error_code == "worker_lost"
+
+
+async def test_redelivery_of_a_finished_job_is_ignored(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    claimed = await jobs.claim(uow_factory, result.job.id, lease=LEASE)
+    assert claimed is not None
+    await jobs.succeed(uow_factory, claimed, {"items": 0})
+
+    assert (
+        await jobs.claim(uow_factory, result.job.id, lease=LEASE, redelivered=True)
+        is None
+    )
+    assert (await job(uow_factory, result.job.id)).status == JobStatus.SUCCEEDED
+
+
+async def test_retry_delay_grows_with_jitter() -> None:
+    with time_machine.travel(datetime(2026, 12, 14, tzinfo=UTC), tick=False):
+        delays = [
+            jobs.retry_delay(attempt).total_seconds() for attempt in (1, 2, 3, 10)
+        ]
+    assert 15 <= delays[0] <= 30
+    assert 30 <= delays[1] <= 60
+    assert 60 <= delays[2] <= 120
+    assert delays[3] <= 15 * 60
+
+
+async def test_job_kind_counts(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    await submit(uow_factory, storage, publisher)
+    async with uow_factory() as uow:
+        counts = await uow.jobs.count_by_status()
+    assert counts == {(JobKind.DOCUMENT_PARSE, JobStatus.QUEUED): 1}

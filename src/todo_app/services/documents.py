@@ -1,0 +1,260 @@
+"""Document import: upload, then (in a worker) parse, extract and save tasks.
+
+The worker side is split in three so the CPU-heavy middle step runs as plain
+synchronous code, outside any event loop:
+
+1. ``start_parse`` (async): claim the job, load the document and its bytes.
+2. ``extract_tasks`` (sync, CPU): Docling → Markdown → action items → tasks.
+3. ``finish_parse`` (async): upsert the tasks and mark the job succeeded.
+"""
+
+import hashlib
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from pathlib import PurePath
+from uuid import UUID
+
+import structlog
+
+from todo_app.domain.errors import (
+    DocumentNotFoundError,
+    DocumentTooLargeError,
+    UnsupportedDocumentError,
+)
+from todo_app.domain.models import (
+    Document,
+    DocumentType,
+    ImportJob,
+    JobKind,
+    Task,
+    TaskSource,
+    new_id,
+    utcnow,
+)
+from todo_app.services import jobs
+from todo_app.services.ports import (
+    ActionItemExtractor,
+    DocumentParser,
+    FileStorage,
+    JobPublisher,
+    UnitOfWork,
+    UnitOfWorkFactory,
+)
+
+log = structlog.stdlib.get_logger(__name__)
+
+_BY_EXTENSION = {
+    ".pdf": DocumentType.PDF,
+    ".docx": DocumentType.DOCX,
+    ".md": DocumentType.MARKDOWN,
+    ".markdown": DocumentType.MARKDOWN,
+}
+HEAD_BYTES = 512
+
+
+def sniff(filename: str, head: bytes) -> DocumentType:
+    """The document's type, from its extension *and* its first bytes.
+
+    Trusting only the client's ``Content-Type`` or extension would let anything
+    reach the parser.
+    """
+    expected = _BY_EXTENSION.get(PurePath(filename).suffix.lower())
+    if expected is None:
+        raise UnsupportedDocumentError(
+            f"{filename!r}: only {', '.join(sorted(_BY_EXTENSION))} files are supported"
+        )
+    match expected:
+        case DocumentType.PDF if head.startswith(b"%PDF-"):
+            return expected
+        case DocumentType.DOCX if head.startswith(b"PK\x03\x04"):  # a ZIP archive
+            return expected
+        case DocumentType.MARKDOWN if head and b"\x00" not in head:
+            return expected
+        case _:
+            raise UnsupportedDocumentError(
+                f"{filename!r} doesn't look like {expected.name}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class Submission:
+    document: Document
+    job: ImportJob | None
+    created: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class UploadLimits:
+    max_bytes: int
+    max_attempts: int
+    publish_grace: timedelta
+
+
+async def submit_document(
+    uow_factory: UnitOfWorkFactory,
+    storage: FileStorage,
+    publisher: JobPublisher,
+    *,
+    owner_id: str,
+    filename: str,
+    chunks: AsyncIterator[bytes],
+    limits: UploadLimits,
+) -> Submission:
+    """Store an upload and queue a parse job. The same file twice is parsed once."""
+    tmp_key = f"tmp/{new_id()}"
+    hasher = hashlib.sha256()
+    size = 0
+    head = bytearray()
+
+    async def counted() -> AsyncIterator[bytes]:
+        # An async generator wrapping another: hashes, measures and enforces
+        # the size limit while the bytes stream to storage, so the whole file
+        # is never held in memory.
+        nonlocal size
+        async for chunk in chunks:
+            size += len(chunk)
+            if size > limits.max_bytes:
+                raise DocumentTooLargeError(limits.max_bytes)
+            hasher.update(chunk)
+            if len(head) < HEAD_BYTES:
+                head.extend(chunk[: HEAD_BYTES - len(head)])
+            yield chunk
+
+    try:
+        await storage.save(tmp_key, counted())
+        content_type = sniff(filename, bytes(head))
+    except BaseException:
+        # BaseException, not Exception: also clean up on cancellation.
+        await storage.delete(tmp_key)
+        raise
+
+    sha256 = hasher.hexdigest()
+    document_id = new_id()
+    document = Document(
+        id=document_id,
+        owner_id=owner_id,
+        filename=PurePath(filename).name[:255],
+        content_type=content_type,
+        size_bytes=size,
+        sha256=sha256,
+        storage_key=f"documents/{document_id}",
+    )
+    job = ImportJob(
+        owner_id=owner_id,
+        kind=JobKind.DOCUMENT_PARSE,
+        document_id=document.id,
+        max_attempts=limits.max_attempts,
+        # If the publish below fails, the sweeper picks the job up after this.
+        available_at=utcnow() + limits.publish_grace,
+    )
+
+    await storage.move(tmp_key, document.storage_key)
+    async with uow_factory() as uow:
+        created = await uow.documents.add(document)
+        if created:
+            await uow.jobs.add(job)
+            await uow.commit()
+        else:
+            existing = await uow.documents.get_by_hash(owner_id, sha256)
+            assert existing is not None
+            latest = await uow.jobs.latest_for_document(existing.id)
+
+    if not created:
+        await storage.delete(document.storage_key)
+        log.info("document_deduplicated", document_id=str(existing.id))
+        return Submission(existing, latest, created=False)
+
+    await jobs.publish(uow_factory, publisher, job)
+    log.info(
+        "document_submitted",
+        document_id=str(document.id),
+        job_id=str(job.id),
+        size=size,
+    )
+    return Submission(document, job, created=True)
+
+
+async def get_document(
+    uow: UnitOfWork, owner_id: str, document_id: UUID
+) -> tuple[Document, ImportJob | None]:
+    async with uow:
+        document = await uow.documents.get(owner_id, document_id)
+        if document is None:
+            raise DocumentNotFoundError(document_id)
+        job = await uow.jobs.latest_for_document(document_id)
+    return document, job
+
+
+# --- Worker side -----------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedParse:
+    job: ImportJob
+    document: Document
+    data: bytes
+
+
+async def start_parse(
+    uow_factory: UnitOfWorkFactory,
+    storage: FileStorage,
+    job_id: UUID,
+    *,
+    lease: timedelta,
+    redelivered: bool = False,
+) -> ClaimedParse | None:
+    job = await jobs.claim(uow_factory, job_id, lease=lease, redelivered=redelivered)
+    if job is None:
+        return None
+    assert job.document_id is not None
+    async with uow_factory() as uow:
+        document = await uow.documents.get(job.owner_id, job.document_id)
+    if document is None:
+        raise DocumentNotFoundError(job.document_id)
+    return ClaimedParse(job, document, await storage.read(document.storage_key))
+
+
+def extract_tasks(
+    claimed: ClaimedParse, parser: DocumentParser, extractor: ActionItemExtractor
+) -> list[Task]:
+    """Synchronous and CPU-bound: runs in the worker process, not on an event loop."""
+    markdown = parser.to_markdown(claimed.document.filename, claimed.data)
+    items = extractor.extract(markdown, reference=claimed.document.created_at)
+    doc, job = claimed.document, claimed.job
+    return [
+        Task(
+            owner_id=doc.owner_id,
+            title=item.title,
+            description=_describe(item.assignee, doc.filename, item.line),
+            # A due date becomes 17:00 UTC that day: the end of a working day.
+            due_at=datetime.combine(item.due, time(17), UTC) if item.due else None,
+            source=TaskSource.DOCUMENT,
+            external_key=f"document:{doc.sha256}:{index}",
+            import_job_id=job.id,
+        )
+        for index, item in enumerate(items)
+    ]
+
+
+def _describe(assignee: str | None, filename: str, line: int) -> str:
+    parts = [f"From {filename}, line {line}."]
+    if assignee:
+        parts.insert(0, f"Assignee: {assignee}.")
+    return " ".join(parts)
+
+
+async def finish_parse(
+    uow_factory: UnitOfWorkFactory, claimed: ClaimedParse, tasks: list[Task]
+) -> dict[str, int]:
+    async with uow_factory() as uow:
+        stats = await uow.tasks.upsert_external(tasks)
+        result = {
+            "items": len(tasks),
+            "created": stats.created,
+            "updated": stats.updated,
+        }
+        await uow.jobs.succeed(claimed.job.id, stats=result)
+        await uow.commit()
+    log.info("document_parsed", job_id=str(claimed.job.id), **result)
+    return result

@@ -1,0 +1,35 @@
+# Fault injection: every app process reaches Postgres, Redis and GitHub
+# through Toxiproxy, which can add latency, cut connections or drop traffic.
+#
+#   docker compose -f compose.yaml -f chaos/compose.chaos.yaml up -d
+#   uv run chaos/toxic.py list
+#
+# Toxiproxy's API is on :8474. See docs/chaos.md for the scenarios.
+
+x-through-toxiproxy: &through-toxiproxy
+  TODO_DATABASE_URL: postgresql+psycopg://todo:todo@toxiproxy:15432/todo
+  TODO_REDIS_URL: redis://toxiproxy:16379/0
+  TODO_GITHUB_API_URL: http://toxiproxy:19000
+
+services:
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes: ["./chaos/toxiproxy.json:/config/toxiproxy.json:ro"]
+    ports: ["8474:8474"]
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 128m }
+
+  api:
+    environment: *through-toxiproxy
+    depends_on: { toxiproxy: { condition: service_started } }
+  worker-parse:
+    environment: *through-toxiproxy
+    depends_on: { toxiproxy: { condition: service_started } }
+  worker-sync:
+    environment: *through-toxiproxy
+    depends_on: { toxiproxy: { condition: service_started } }
+  beat:
+    environment: *through-toxiproxy
+    depends_on: { toxiproxy: { condition: service_started } }

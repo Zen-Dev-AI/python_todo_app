@@ -32,6 +32,28 @@ deploying them later (ECS, or Kubernetes in eks-platform) needs no code changes.
 | Tests | pytest, anyio plugin, testcontainers, polyfactory, hypothesis, respx, time-machine, coverage.py |
 | Load, faults | k6, Toxiproxy |
 
+## Status (2026-12-12)
+
+All eight phases are built and verified against the Compose stack. Where the
+result differs from the plan:
+
+- **Phase 3:** the `action-items` package builds (`uv build --package
+  action-items`), and a `testpypi` index is configured, but it isn't published:
+  that needs a TestPyPI account and token. See
+  [its README](../packages/action_items/README.md).
+- **Phase 4:** one sync job per repository rather than several repositories
+  in one task. `TaskGroup` + semaphore fetch a repository's pages concurrently
+  instead. Simpler retries and isolation; same concurrency lessons.
+- **Phase 5:** [observability.md](observability.md). Building it found two
+  bugs (traces cut at the broker; `asyncio.Runner` reusing the first task's
+  context).
+- **Phase 6:** [load-test.md](load-test.md). All API targets met; the
+  2-minute job-lag target is missed for a 100-document burst (CPU bound).
+- **Phase 7:** [chaos.md](chaos.md), five postmortems in
+  [postmortems/](postmortems/). Two follow-ups left open on purpose: run the
+  app as a non-superuser database role, and decide whether parse timeouts
+  should be retried.
+
 ## Phases
 
 | # | Phase | Done means | Checklist items |
