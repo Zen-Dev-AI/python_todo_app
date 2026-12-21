@@ -125,8 +125,10 @@ class Resources:
 
     @classmethod
     def build(cls, settings: Settings) -> Resources:
-        # Workers run one task at a time per process: a small pool is enough.
-        engine = create_engine(settings, pool_size=2)
+        # Sized by TODO_DB_POOL_SIZE / TODO_DB_MAX_OVERFLOW like every process;
+        # compose.yaml gives workers 2 + 0 (one task at a time per process).
+        # See the connection budget in docs/design.md, section 3.
+        engine = create_engine(settings)
         telemetry.instrument_engine(engine)
         token = (
             settings.github_token.get_secret_value() if settings.github_token else None

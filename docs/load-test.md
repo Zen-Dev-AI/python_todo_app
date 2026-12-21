@@ -13,7 +13,9 @@ estimates in [design.md, section 3](design.md#3-scale-estimates).
   (4 processes), Postgres 2 CPUs / 1 GB, Redis 1 CPU.
 - Telemetry on with every trace kept, unless a row says otherwise.
 - Scripts are in `loadtest/`. Raw k6 summaries are written to
-  `loadtest/results/` (git-ignored); `loadtest/knee.py` turns a CSV run into
+  `loadtest/results/`: the k6 summaries (`*.json`, a few hundred KB) are
+  committed; the per-request CSVs (about 250 MB) stay local only and are
+  git-ignored. `loadtest/knee.py` turns a CSV run into
   10-second buckets.
 
 ```sh
@@ -50,6 +52,10 @@ passes 1 s. Server-side p95 from Prometheus, 4 API processes on 2 CPUs:
 | Telemetry off                         | ~500 req/s        | ~570 req/s      | ~750 req/s   |
 | Telemetry on, 10 % of traces kept     | ~370 req/s        | ~430 req/s      | ~600 req/s   |
 | Telemetry on, every trace kept        | ~300 req/s        | ~360 req/s      | ~500 req/s   |
+
+Raw data: these numbers were read from Prometheus, which isn't kept between
+runs. The k6 side of each run is in `loadtest/results/bp-*.csv`, local only
+(see above); `crud-breakpoint*.json` are their committed summaries.
 
 The ceiling is CPU: the API container sits at its 2-CPU limit while Postgres
 stays under 40 %. Pool waits (`QueuePool limit ... timed out`) appear only
@@ -112,7 +118,9 @@ Compared with the estimates:
 
 50 repositories, all asked to sync at the same moment, with the fake GitHub
 answering in 200 ms. Each first sync is 250 issues on 3 pages (2 and 3
-fetched concurrently):
+fetched concurrently, as the client did then; it now reads pages one at a
+time by keyset, see design.md section 6, so a cold first sync of 3 pages
+takes about one more round trip):
 
 | Run                | Sync lag p50 | p95   | `POST /sync` p95 |
 | ------------------ | ------------ | ----- | ---------------- |
@@ -120,7 +128,9 @@ fetched concurrently):
 | Again, warm        | 1.9 s        | 2.6 s | 179 ms           |
 
 - Lag matches the model: 50 jobs over 4 sync processes is about 13 rounds of
-  ~0.5 s (page 1, then pages 2–3 together).
+  ~0.5 s (page 1, then pages 2–3 together). The warm run (all `304`) is one
+  request per sync either way, so it is unchanged. The warm run's raw
+  summary is `loadtest/results/sync-storm-50.json`; the cold run's wasn't kept.
 - The second run was **100 % `304 Not Modified`**: free on GitHub's rate limit.
 - `POST /sync` was slow on the cold run: 50 requests at the same instant on
   freshly started processes. A trace shows the time in `connect` spans:

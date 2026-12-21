@@ -12,10 +12,16 @@ With Postgres limited to 20 connections and the breakpoint load test running,
 should. Looking into it turned up two real problems:
 
 1. **The connection budget in the design wasn't implemented.** design.md
-   gives each worker process a pool of 2 (about 52 connections worst case).
-   Nothing set that, so workers used the default 5 + 5 overflow. Worst case:
-   4 × 10 (API) + 2 × 10 (parse) + 4 × 10 (sync) = **100**, against 97
-   available.
+   gives each worker process 2 connections (about 52 worst case). The worker
+   code did pass a pool size of 2, but nothing limited its overflow, so each
+   worker process could hold 2 + 5 (the default `TODO_DB_MAX_OVERFLOW`) = 7.
+   Worst case: 4 × 10 (API) + 2 × 7 (parse) + 4 × 7 (sync) = **82**, against
+   97 available. Not over the limit on paper, but with 30 more connections
+   than the design said, and at `max_connections=20` far over.
+
+   *(Corrected after review: an earlier version of this postmortem said the
+   workers ran 5 + 5, for 100 worst case. The code passed `pool_size=2`; only
+   the overflow was unlimited.)*
 2. **The app connects as a superuser.** The image's `POSTGRES_USER` (`todo`)
    is a superuser, and the app uses it. Postgres keeps 3 connections for
    superusers (`superuser_reserved_connections`) so an admin can always get
@@ -41,7 +47,9 @@ holding a connection. Shedding load with a 503 there is correct.
 ## Fix
 
 - `compose.yaml` sets `TODO_DB_POOL_SIZE=2` and `TODO_DB_MAX_OVERFLOW=0` for both
-  workers, with the budget written next to it:
+  workers, with the budget written next to it. (The hard-coded `pool_size=2`
+  in the worker was removed after review, so these settings are the one
+  place the worker pool is sized.)
 
   | Service      | Processes | Pool + overflow | Max |
   | ------------ | --------- | --------------- | --- |

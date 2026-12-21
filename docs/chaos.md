@@ -47,12 +47,20 @@ non-retryable, so the job goes straight to `dead` on attempt 1
 ## How each fix was checked
 
 Each scenario was run before and after its fix, and each fix has a test that
-reproduces the failure without Docker:
+reproduces the failure without the Compose stack. Most are integration tests,
+which need Docker: testcontainers starts a throwaway Postgres (and Redis) for
+them. Only the unit test runs with no Docker at all (`uv run scripts/check.py
+--fast`).
 
-| Fix | Test |
-| --- | ---- |
-| Sweeper republishes stale `queued` jobs | `test_sweeper_requeues_jobs_whose_message_was_lost` |
-| Redelivery takes over a running job, up to `max_attempts` | `test_redelivered_message_takes_over_until_attempts_run_out` |
-| Worker pools sized to the budget | (configuration; re-run at `max_connections=60`: no "too many clients") |
-| Scheduling by last attempt | `test_a_failing_source_waits_a_full_interval` |
-| Timeouts found inside wrapped errors | `test_timeouts_are_found_inside_wrapped_errors` |
+| Fix | Test | Needs Docker |
+| --- | ---- | ------------ |
+| Sweeper republishes stale `queued` jobs | `test_sweeper_requeues_jobs_whose_message_was_lost` (`tests/integration/test_jobs.py`) | yes |
+| Redelivery takes over a running job, up to `max_attempts` | `test_redelivered_message_takes_over_until_attempts_run_out` (`tests/integration/test_jobs.py`) | yes |
+| Worker pools sized to the budget | (configuration; re-run at `max_connections=60`: no "too many clients") | — |
+| Scheduling by last attempt | `test_a_failing_source_waits_a_full_interval` (`tests/integration/test_sync.py`) | yes |
+| Timeouts found inside wrapped errors | `test_timeouts_are_found_inside_wrapped_errors` (`tests/unit/test_documents.py`) | no |
+
+The review after Phase 8 added more of the same kind: a sync timeout recorded
+as `sync_timeout`, a database error recorded as a failure rather than left to
+the lease, a stale attempt fenced out after a take-over, and the sweeper not
+duplicating messages during a backlog (all in `tests/integration`, so Docker).

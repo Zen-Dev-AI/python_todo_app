@@ -11,7 +11,6 @@ htmlcov/
 .pytest_cache/
 .ruff_cache/
 .hypothesis/
-loadtest/results/*.json
 loadtest/results/*.csv
 !loadtest/results/.gitkeep
 data/

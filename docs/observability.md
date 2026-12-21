@@ -20,8 +20,10 @@ and local runs leave it off, so they never need a Collector.
 - **FastAPI**: a server span per request. Metric
   `http_server_request_duration_seconds`, labelled by `http_route`
   (`/v1/tasks/{task_id}`, never the raw path, so it has few distinct values).
-  `OTEL_SEMCONV_STABILITY_OPT_IN=http` in `compose.yaml` selects these stable
-  names. Without it the older experimental names are used, and those label
+  `OTEL_SEMCONV_STABILITY_OPT_IN=http` selects these stable names. It is set
+  in code, in `telemetry.setup` (`os.environ.setdefault`, before any
+  instrumentation loads), so every process gets it without configuration;
+  setting the variable yourself still wins. Without it the older experimental names are used, and those label
   by `http_target`.
 - **SQLAlchemy**: a span per statement and `db_client_connection_count` by
   state (`used` / `idle`), per service. That is pool use you can see.
@@ -44,13 +46,21 @@ Custom metrics (`src/todo_app/metrics.py`):
 | `todo_queue_depth`          | gauge     | `queue`           | messages waiting in the Redis list    |
 
 `outcome` is `succeeded`, `failed` (the job records whether it will be
-retried), `timeout`, `rate_limited` or `crashed` (an exception nobody
-expected; the lease runs out and the sweeper retries it). A message for a job
-that was already claimed or finished is not counted: nothing ran.
+retried; an unexpected exception is a retryable `failed`, logged as
+`job_attempt_crashed` with its traceback), `timeout`, `rate_limited`, or
+`superseded` (the attempt's lease ran out and the job was retried by someone
+else, so its result was discarded). A message for a job that was already
+claimed or finished is not counted: nothing ran.
 
-The two gauges are set by the sweep task (every 30 s, from beat). Counting
-rows is cheap at this size, and doing it in one place means the numbers are
-not reported once per worker process.
+The two gauges are set by the sweep task (every 30 s, from beat), so the
+database is counted once per sweep, not by every process. But a gauge is
+exported *per process*: every sync worker process that has ever run a sweep
+keeps exporting the last values it set, each with its own `service.instance`.
+Query them with `max by (kind, status) (todo_jobs)` (as the dashboard does),
+never `sum`, which would count each value once per process. `todo_jobs`
+covers every kind and status pair, 0 included, so a status that empties drops
+to 0 instead of keeping its last count; `succeeded` isn't counted (it is all
+of history).
 
 ## One upload, one trace
 
