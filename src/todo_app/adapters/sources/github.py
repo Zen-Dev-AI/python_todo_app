@@ -1,4 +1,4 @@
-"""GitHub issues client: async httpx, ETags, concurrent pagination, retries.
+"""GitHub issues client: async httpx, ETags, keyset pagination, retries.
 
 How a fetch works:
 

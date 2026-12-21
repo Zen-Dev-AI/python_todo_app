@@ -90,6 +90,9 @@ explicit = true
 line-length = 88
 target-version = "py314"
 src = ["src", "packages/action_items/src", "tests"]
+# The guides quote fragments of the code (indented, mid-call), which Ruff's
+# Markdown code-block formatter would rewrite into something else.
+extend-exclude = ["docs/python"]
 
 [tool.ruff.lint]
 select = [
