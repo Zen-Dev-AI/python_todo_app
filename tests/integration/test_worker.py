@@ -80,6 +80,8 @@ def test_publish_puts_message_on_the_queue(
     submitted = submit(rt)
     assert client.llen("parse") == 1
     assert job(rt, submitted.id).status == JobStatus.QUEUED
+    depth = rt.run(rt.resources.publisher.queue_depth(JobKind.DOCUMENT_PARSE))
+    assert depth == 1
     client.close()
 
 

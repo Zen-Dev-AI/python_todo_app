@@ -8,7 +8,7 @@ in-memory fakes and never import SQLAlchemy, Celery, Docling or httpx.
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import TracebackType
 from typing import Protocol, Self
 from uuid import UUID
@@ -175,7 +175,11 @@ class JobRepository(Protocol):
         """Restart a queued job's clock after re-publishing it."""
         ...
 
-    async def count_by_status(self) -> dict[tuple[JobKind, JobStatus], int]: ...
+    async def count_by_status(self) -> dict[tuple[JobKind, JobStatus], int]:
+        """Every kind and status pair (active or dead), 0 where there are no rows."""
+        ...
+
+    async def count_queued(self) -> dict[JobKind, int]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,9 +191,16 @@ class StoredResponse:
 
 class IdempotencyRepository(Protocol):
     async def reserve(
-        self, owner_id: str, key: str, request_hash: str
+        self, owner_id: str, key: str, request_hash: str, *, ttl: timedelta
     ) -> StoredResponse | None:
-        """Claim ``key``. Returns the stored response if it was already used."""
+        """Claim ``key`` for ``ttl``. Returns the stored response if it is in use.
+
+        An expired key is free: reserving it starts over.
+        """
+        ...
+
+    async def purge_expired(self, *, limit: int) -> int:
+        """Delete up to ``limit`` expired keys; returns how many."""
         ...
 
     async def save_response(
@@ -248,6 +259,10 @@ class JobPublisher(Protocol):
         """Put the job on its queue. Raises ``DependencyUnavailableError``."""
         ...
 
+    async def queue_depth(self, kind: JobKind) -> int:
+        """Messages waiting in ``kind``'s queue. Raises ``DependencyUnavailableError``."""
+        ...
+
 
 class FileStorage(Protocol):
     async def save(self, key: str, chunks: AsyncIterator[bytes]) -> None: ...
@@ -256,7 +271,9 @@ class FileStorage(Protocol):
         """The stored bytes. Raises ``StoredFileMissingError`` if there are none."""
         ...
 
-    async def move(self, src: str, dst: str) -> None: ...
+    async def move(self, src: str, dst: str) -> None:
+        """Move ``src`` to ``dst``, replacing ``dst`` if it exists."""
+        ...
 
     async def delete(self, key: str) -> None: ...
 

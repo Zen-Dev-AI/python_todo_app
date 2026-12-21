@@ -8,7 +8,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -46,6 +46,11 @@ def request_fingerprint(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+# How long a key replays its first response. After that the key is free, and
+# the sweeper deletes the row (jobs.sweep).
+IDEMPOTENCY_TTL = timedelta(hours=24)
+
+
 async def create_task(
     uow: UnitOfWork,
     owner_id: str,
@@ -81,7 +86,7 @@ async def create_task(
             # either both are saved or neither is. A concurrent request with the
             # same key blocks on the unique index until this one commits.
             stored = await uow.idempotency.reserve(
-                owner_id, idempotency_key, fingerprint
+                owner_id, idempotency_key, fingerprint, ttl=IDEMPOTENCY_TTL
             )
             if stored is not None:
                 if stored.request_hash != fingerprint:

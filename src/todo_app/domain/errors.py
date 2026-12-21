@@ -104,6 +104,14 @@ class SyncAlreadyActiveError(DomainError):
         self.source_id = source_id
 
 
+class ParseAlreadyActiveError(DomainError):
+    code: ClassVar[str] = "parse_already_active"
+
+    def __init__(self, document_id: UUID) -> None:
+        super().__init__(f"document {document_id} already has a parse job in progress")
+        self.document_id = document_id
+
+
 # --- Bad input -------------------------------------------------------------------
 
 

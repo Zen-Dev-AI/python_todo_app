@@ -331,10 +331,8 @@ async def run_attempt(
     return AttemptResult(job, outcome)
 
 
-# How long a job may sit in "queued" before the sweeper assumes its message
-# was lost (Redis restarted without persistence, a queue was purged) and
-# publishes it again. Longer than any honest wait in the queue, so a duplicate
-# is rare; a duplicate is harmless anyway (the claim is conditional).
+# How long a job may sit in "queued" before the sweeper suspects its message
+# was lost (Redis restarted without persistence, a queue was purged).
 # Configurable as TODO_JOB_REQUEUE_AFTER_S.
 REQUEUE_AFTER = timedelta(minutes=10)
 
@@ -344,6 +342,7 @@ class SweepResult:
     released: int
     published: int
     requeued: int = 0
+    keys_purged: int = 0
 
 
 async def sweep(
@@ -356,12 +355,14 @@ async def sweep(
 ) -> SweepResult:
     """Repair what the happy path can't: dead workers and lost messages.
 
-    1. Running jobs whose lease expired (the worker died or hung) go back to
-       pending, or to dead when out of attempts: that's how a document that
-       crashes the worker every time ends up dead instead of looping forever.
+    1. Running jobs whose lease expired (the worker died or hung) end their
+       attempt as ``worker_lost``: back to pending with the usual backoff, or
+       dead when out of attempts. That's how a document that crashes the
+       worker every time ends up dead instead of looping forever.
     2. Pending jobs whose ``available_at`` has passed get published.
-    3. Queued jobs nobody claimed for ``requeue_after`` get published again:
-       their message was probably lost with Redis (docs/postmortems).
+    3. Queued jobs nobody claimed for ``requeue_after`` are published again,
+       but only as many as the broker is missing (see ``_requeue_lost``).
+    4. Expired idempotency keys are deleted.
     """
     now = now or utcnow()
     async with uow_factory() as uow:
@@ -400,10 +401,63 @@ async def sweep(
     if published:
         log.info("jobs_republished", count=published)
 
+    requeued = await _requeue_lost(
+        uow_factory, publisher, now=now, batch=batch, requeue_after=requeue_after
+    )
+
+    async with uow_factory() as uow:
+        purged = await uow.idempotency.purge_expired(limit=batch * 10)
+        await uow.commit()
+    return SweepResult(
+        released=len(expired),
+        published=published,
+        requeued=requeued,
+        keys_purged=purged,
+    )
+
+
+async def _requeue_lost(
+    uow_factory: UnitOfWorkFactory,
+    publisher: JobPublisher,
+    *,
+    now: datetime,
+    batch: int,
+    requeue_after: timedelta,
+) -> int:
+    """Re-publish queued jobs whose message is gone, and only those.
+
+    A job queued for a long time is usually just waiting its turn: during a
+    backlog (a thousand documents uploaded at once), every queued job is
+    "stale", and re-publishing them all would double the backlog with
+    duplicates, every sweep. So compare, per queue, the jobs Postgres says are
+    queued with the messages the broker holds. Each queued job should have
+    one; if the broker holds fewer, the difference was lost, and the oldest
+    stale jobs are re-published to make it up. (Which job's message is missing
+    can't be known; re-publishing an old one is the best guess, and a wrong
+    guess only means a harmless duplicate.)
+    """
     requeued = 0
     async with uow_factory() as uow:
+        queued = await uow.jobs.count_queued()
         stale = await uow.jobs.stale_queued(now - requeue_after, limit=batch)
-        for job in stale:
+        republish: list[ImportJob] = []
+        for kind in JobKind:
+            candidates = [j for j in stale if j.kind is kind]
+            if not candidates:
+                continue
+            try:
+                depth = await publisher.queue_depth(kind)
+            except DependencyUnavailableError as exc:
+                log.warning("sweep_queue_depth_failed", kind=kind, error=str(exc))
+                continue
+            missing = queued[kind] - depth
+            if missing <= 0:
+                log.info(
+                    "queued_jobs_waiting", kind=kind, queued=queued[kind], depth=depth
+                )
+                continue
+            republish.extend(candidates[:missing])  # oldest first
+        for job in republish:
             try:
                 await publisher.publish(job)
             except DependencyUnavailableError as exc:
@@ -416,6 +470,6 @@ async def sweep(
         log.warning(
             "stale_jobs_requeued",
             count=requeued,
-            job_ids=[str(j.id) for j in stale[:requeued]],
+            job_ids=[str(j.id) for j in republish[:requeued]],
         )
-    return SweepResult(released=len(expired), published=published, requeued=requeued)
+    return requeued

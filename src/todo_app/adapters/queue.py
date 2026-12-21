@@ -26,6 +26,10 @@ _TASK_FOR_KIND = {
     JobKind.DOCUMENT_PARSE: PARSE_DOCUMENT,
     JobKind.GITHUB_SYNC: SYNC_SOURCE,
 }
+QUEUE_FOR_KIND = {
+    JobKind.DOCUMENT_PARSE: PARSE_QUEUE,
+    JobKind.GITHUB_SYNC: SYNC_QUEUE,
+}
 
 
 def create_celery(settings: Settings) -> Celery:
@@ -103,5 +107,21 @@ class CeleryJobPublisher:
             # can't be cancelled, but abandon_on_cancel lets us stop waiting.
             with anyio.fail_after(self._timeout_s):
                 await anyio.to_thread.run_sync(send, abandon_on_cancel=True)
+        except (TimeoutError, KombuError, OperationalError, OSError) as exc:
+            raise DependencyUnavailableError(f"broker unavailable: {exc!r}") from exc
+
+    async def queue_depth(self, kind: JobKind) -> int:
+        def depth() -> int:
+            # A passive declare asks the broker about an existing queue without
+            # creating it; on Redis, message_count is LLEN of the queue's list.
+            with self._app.connection_for_read() as conn:
+                result = conn.default_channel.queue_declare(
+                    queue=QUEUE_FOR_KIND[kind], passive=True
+                )
+            return int(result.message_count)
+
+        try:
+            with anyio.fail_after(self._timeout_s):
+                return await anyio.to_thread.run_sync(depth, abandon_on_cancel=True)
         except (TimeoutError, KombuError, OperationalError, OSError) as exc:
             raise DependencyUnavailableError(f"broker unavailable: {exc!r}") from exc

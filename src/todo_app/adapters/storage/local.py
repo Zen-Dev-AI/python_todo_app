@@ -40,7 +40,8 @@ class LocalFileStorage:
     async def move(self, src: str, dst: str) -> None:
         target = anyio.Path(self._path(dst))
         await target.parent.mkdir(parents=True, exist_ok=True)
-        await anyio.Path(self._path(src)).rename(target)
+        # replace, not rename: on Windows, rename fails if the target exists.
+        await anyio.Path(self._path(src)).replace(target)
 
     async def delete(self, key: str) -> None:
         await anyio.Path(self._path(key)).unlink(missing_ok=True)

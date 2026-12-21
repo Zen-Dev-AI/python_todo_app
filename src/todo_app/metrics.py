@@ -23,7 +23,8 @@ jobs_finished = _meter.create_counter(
     "todo.job.attempts", description="Job attempts by kind and outcome"
 )
 jobs_by_status = _meter.create_gauge(
-    "todo.jobs", description="Jobs in the database by kind and status"
+    "todo.jobs",
+    description="Jobs in the database by kind and status (active and dead only)",
 )
 queue_depth = _meter.create_gauge(
     "todo.queue.depth", description="Messages waiting in each Celery queue"

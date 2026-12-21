@@ -6,6 +6,8 @@ from uuid import UUID
 
 import pytest
 import time_machine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.conftest import chunks_of
 from tests.fakes import FakePublisher, MemoryStorage, TextParser
@@ -353,7 +355,20 @@ async def test_job_kind_counts(
     await submit(uow_factory, storage, publisher)
     async with uow_factory() as uow:
         counts = await uow.jobs.count_by_status()
-    assert counts == {(JobKind.DOCUMENT_PARSE, JobStatus.QUEUED): 1}
+    # Every kind and status pair, zeros included, so a gauge set from this
+    # drops to 0 when the last job leaves a status. Succeeded isn't counted.
+    expected = {
+        (kind, status): 0
+        for kind in JobKind
+        for status in (
+            JobStatus.PENDING,
+            JobStatus.QUEUED,
+            JobStatus.RUNNING,
+            JobStatus.DEAD,
+        )
+    }
+    expected[JobKind.DOCUMENT_PARSE, JobStatus.QUEUED] = 1
+    assert counts == expected
 
 
 # --- One attempt runner (review findings 2 and 4) --------------------------------
@@ -434,3 +449,104 @@ async def test_a_stale_attempt_cannot_finish_the_job(
     # Its failure can't land either.
     assert await jobs.fail(uow_factory, attempt.job, BOOM) is None
     assert (await job(uow_factory, job_id)).status == JobStatus.RUNNING
+
+
+# --- Smaller fixes (review findings 5, 6 and 8) ----------------------------------
+
+
+async def kill(uow_factory: SqlUnitOfWorkFactory, job_id: UUID) -> None:
+    claimed = await jobs.claim(uow_factory, job_id, lease=LEASE)
+    assert claimed is not None
+    dead = jobs.Failure(code="document_parse_failed", detail="bad", retryable=False)
+    assert await jobs.fail(uow_factory, claimed, dead) == JobStatus.DEAD
+
+
+async def test_reuploading_a_dead_document_parses_it_again(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    first = await submit(uow_factory, storage, publisher)
+    assert first.job is not None
+    await kill(uow_factory, first.job.id)
+    storage.files.clear()  # say the stored file was lost too
+
+    again = await submit(uow_factory, storage, publisher)
+
+    assert (again.created, again.reparsed) == (False, True)
+    assert again.document.id == first.document.id
+    assert again.job is not None
+    assert again.job.id != first.job.id
+    assert publisher.published[-1].id == again.job.id
+    assert (await job(uow_factory, again.job.id)).status == JobStatus.QUEUED
+    # The upload restored the file under the document's own key.
+    assert storage.files == {first.document.storage_key: NOTES}
+
+    # While that parse is active, another upload returns it: no new job.
+    third = await submit(uow_factory, storage, publisher)
+    assert third.job is not None
+    assert (third.reparsed, third.job.id) == (False, again.job.id)
+    assert len(publisher.published) == 2
+
+
+async def test_concurrent_reuploads_of_a_dead_document_start_one_parse(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    first = await submit(uow_factory, storage, publisher)
+    assert first.job is not None
+    await kill(uow_factory, first.job.id)
+
+    results = await asyncio.gather(
+        *(submit(uow_factory, storage, publisher) for _ in range(5))
+    )
+
+    assert sum(r.reparsed for r in results) == 1
+    assert len({r.job.id for r in results if r.job is not None}) == 1
+
+
+async def test_long_queue_is_not_flooded_with_duplicates(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    """An honest backlog: five jobs queued for 11 minutes, every message still
+    in the broker. Nothing is lost, so nothing is re-published."""
+    for n in range(5):
+        await submit(uow_factory, storage, publisher, data=NOTES + str(n).encode())
+    assert len(publisher.published) == 5
+    later = datetime.now(UTC) + timedelta(minutes=11)
+
+    assert (await jobs.sweep(uow_factory, publisher, now=later)).requeued == 0
+    assert len(publisher.published) == 5  # no duplicates
+
+    # Redis loses two messages: exactly two jobs are re-published.
+    del publisher.published[:2]
+    assert (await jobs.sweep(uow_factory, publisher, now=later)).requeued == 2
+    assert len(publisher.published) == 5
+    assert len({j.id for j in publisher.published}) == 5
+
+
+async def expire_all_keys(engine: AsyncEngine) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE idempotency_keys SET expires_at = now() - interval '1 second'")
+        )
+
+
+async def test_expired_idempotency_keys_are_free_and_purged(
+    uow_factory: SqlUnitOfWorkFactory, publisher: FakePublisher, engine: AsyncEngine
+) -> None:
+    async with uow_factory() as uow:
+        assert await uow.idempotency.reserve("alice", "k1", "hash-a", ttl=LEASE) is None
+        await uow.idempotency.save_response(
+            "alice", "k1", status_code=201, body={"a": 1}
+        )
+        await uow.commit()
+    async with uow_factory() as uow:
+        stored = await uow.idempotency.reserve("alice", "k1", "hash-b", ttl=LEASE)
+    assert stored is not None
+    assert stored.request_hash == "hash-a"  # in use: replayed
+
+    await expire_all_keys(engine)  # 24 hours pass
+    async with uow_factory() as uow:
+        assert await uow.idempotency.reserve("alice", "k1", "hash-b", ttl=LEASE) is None
+        await uow.commit()
+
+    await expire_all_keys(engine)
+    assert (await jobs.sweep(uow_factory, publisher)).keys_purged == 1

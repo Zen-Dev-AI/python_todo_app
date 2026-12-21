@@ -15,12 +15,14 @@ from todo_app.domain.errors import (
     StoredFileMissingError,
     UpstreamError,
 )
-from todo_app.domain.models import ImportJob
+from todo_app.domain.models import ImportJob, JobKind
 from todo_app.services.ports import Issue, IssueBatch
 
 
 @dataclass
 class FakePublisher:
+    """A broker whose queues are ``published``: clear it to "lose" messages."""
+
     published: list[ImportJob] = field(default_factory=list)
     down: bool = False
 
@@ -28,6 +30,11 @@ class FakePublisher:
         if self.down:
             raise DependencyUnavailableError("broker unavailable: fake outage")
         self.published.append(job)
+
+    async def queue_depth(self, kind: JobKind) -> int:
+        if self.down:
+            raise DependencyUnavailableError("broker unavailable: fake outage")
+        return sum(job.kind is kind for job in self.published)
 
 
 @dataclass

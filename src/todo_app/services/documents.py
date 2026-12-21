@@ -14,7 +14,7 @@ records the outcome; ``parse_document`` supplies the body:
 
 import hashlib
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from pathlib import PurePath
 from uuid import UUID
@@ -24,6 +24,7 @@ import structlog
 from todo_app.domain.errors import (
     DocumentNotFoundError,
     DocumentTooLargeError,
+    ParseAlreadyActiveError,
     UnsupportedDocumentError,
 )
 from todo_app.domain.models import (
@@ -31,6 +32,7 @@ from todo_app.domain.models import (
     DocumentType,
     ImportJob,
     JobKind,
+    JobStatus,
     Task,
     TaskSource,
     new_id,
@@ -85,7 +87,10 @@ def sniff(filename: str, head: bytes) -> DocumentType:
 class Submission:
     document: Document
     job: ImportJob | None
-    created: bool
+    created: bool  # a new document
+    # An existing document whose last parse was dead (or that had none): this
+    # upload started a new parse job for it.
+    reparsed: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -163,11 +168,19 @@ async def submit_document(
             existing = await uow.documents.get_by_hash(owner_id, sha256)
             assert existing is not None
             latest = await uow.jobs.latest_for_document(existing.id)
+            if latest is None or latest.status is JobStatus.DEAD:
+                job, latest = await _reparse(
+                    uow, storage, existing, upload_key=document.storage_key, job=job
+                )
 
     if not created:
-        await storage.delete(document.storage_key)
-        log.info("document_deduplicated", document_id=str(existing.id))
-        return Submission(existing, latest, created=False)
+        if job.document_id != existing.id:  # not re-parsed: drop the copy
+            await storage.delete(document.storage_key)
+            log.info("document_deduplicated", document_id=str(existing.id))
+            return Submission(existing, latest, created=False)
+        await jobs.publish(uow_factory, publisher, job)
+        log.info("document_reparsed", document_id=str(existing.id), job_id=str(job.id))
+        return Submission(existing, job, created=False, reparsed=True)
 
     await jobs.publish(uow_factory, publisher, job)
     log.info(
@@ -177,6 +190,35 @@ async def submit_document(
         size=size,
     )
     return Submission(document, job, created=True)
+
+
+async def _reparse(
+    uow: UnitOfWork,
+    storage: FileStorage,
+    existing: Document,
+    *,
+    upload_key: str,
+    job: ImportJob,
+) -> tuple[ImportJob, ImportJob | None]:
+    """The same file again, and its last parse is dead: parse it again.
+
+    The rule: uploading a document whose latest parse job is ``dead`` (or
+    missing) starts a new parse job; while one is pending, queued, running or
+    succeeded, the upload just returns it. The fresh upload's bytes replace
+    the stored file (identical, same SHA-256), which also repairs a document
+    whose file was lost. Returns (job, latest): ``job.document_id`` is the
+    existing document's only if a new job was created.
+    """
+    reparse = replace(job, document_id=existing.id)
+    # Restore the file before the job can be claimed.
+    await storage.move(upload_key, existing.storage_key)
+    try:
+        await uow.jobs.add(reparse)
+    except ParseAlreadyActiveError:
+        # A concurrent upload of the same file won: return its job.
+        return job, await uow.jobs.latest_for_document(existing.id)
+    await uow.commit()
+    return reparse, reparse
 
 
 async def get_document(

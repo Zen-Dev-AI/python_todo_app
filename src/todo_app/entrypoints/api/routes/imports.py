@@ -66,7 +66,9 @@ async def upload_document(
         ),
     )
     body = DocumentOut.of(result.document, result.job).model_dump(mode="json")
-    code = status.HTTP_202_ACCEPTED if result.created else status.HTTP_200_OK
+    # 202: a parse job was started (a new document, or a dead one re-parsed).
+    started = result.created or result.reparsed
+    code = status.HTTP_202_ACCEPTED if started else status.HTTP_200_OK
     return JSONResponse(body, status_code=code)
 
 

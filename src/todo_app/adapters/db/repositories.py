@@ -6,7 +6,7 @@ the database decides atomically, so two workers can't both win.
 """
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -22,14 +22,20 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
+    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from todo_app.domain.errors import SourceAlreadyExistsError, SyncAlreadyActiveError
+from todo_app.domain.errors import (
+    ParseAlreadyActiveError,
+    SourceAlreadyExistsError,
+    SyncAlreadyActiveError,
+)
 from todo_app.domain.models import (
+    ACTIVE_JOB_STATUSES,
     Document,
     DocumentType,
     ImportJob,
@@ -402,11 +408,11 @@ class SqlJobRepository:
                     )
                 )
         except IntegrityError as exc:
-            if (
-                job.source_id
-                and _constraint_name(exc) == "uq_import_jobs_active_source_id"
-            ):
+            constraint = _constraint_name(exc)
+            if job.source_id and constraint == "uq_import_jobs_active_source_id":
                 raise SyncAlreadyActiveError(job.source_id) from exc
+            if job.document_id and constraint == "uq_import_jobs_active_document_id":
+                raise ParseAlreadyActiveError(job.document_id) from exc
             raise
 
     async def get(self, owner_id: str, job_id: UUID) -> ImportJob | None:
@@ -608,14 +614,33 @@ class SqlJobRepository:
         await self._transition(job_id, from_=JobStatus.QUEUED)
 
     async def count_by_status(self) -> dict[tuple[JobKind, JobStatus], int]:
+        # Every pair, 0 where there are no rows: a gauge that is only set when
+        # rows exist would keep reporting its last value after they're gone.
+        # Only active statuses and dead are counted; succeeded is all of
+        # history, and growing.
+        counted = [*(s.value for s in ACTIVE_JOB_STATUSES), JobStatus.DEAD.value]
         rows = await self._session.execute(
-            select(ImportJobRow.kind, ImportJobRow.status, func.count()).group_by(
-                ImportJobRow.kind, ImportJobRow.status
-            )
+            select(ImportJobRow.kind, ImportJobRow.status, func.count())
+            .where(ImportJobRow.status.in_(counted))
+            .group_by(ImportJobRow.kind, ImportJobRow.status)
         )
-        return {
-            (JobKind(kind), JobStatus(status)): count for kind, status, count in rows
+        counts = {
+            (kind, JobStatus(status)): 0 for kind in JobKind for status in counted
         }
+        for kind, status, count in rows:
+            counts[JobKind(kind), JobStatus(status)] = count
+        return counts
+
+    async def count_queued(self) -> dict[JobKind, int]:
+        rows = await self._session.execute(
+            select(ImportJobRow.kind, func.count())
+            .where(ImportJobRow.status == JobStatus.QUEUED.value)
+            .group_by(ImportJobRow.kind)
+        )
+        counts = dict.fromkeys(JobKind, 0)
+        for kind, count in rows:
+            counts[JobKind(kind)] = count
+        return counts
 
 
 # --- Idempotency keys --------------------------------------------------------------
@@ -626,13 +651,28 @@ class SqlIdempotencyRepository:
         self._session = session
 
     async def reserve(
-        self, owner_id: str, key: str, request_hash: str
+        self, owner_id: str, key: str, request_hash: str, *, ttl: timedelta
     ) -> StoredResponse | None:
+        # Insert, or take over a row whose key has expired: one statement, so
+        # two requests racing for an expired key can't both win.
+        insert_ = pg_insert(IdempotencyKeyRow).values(
+            owner_id=owner_id,
+            key=key,
+            request_hash=request_hash,
+            expires_at=func.now() + ttl,
+        )
         inserted = await self._session.scalar(
-            pg_insert(IdempotencyKeyRow)
-            .values(owner_id=owner_id, key=key, request_hash=request_hash)
-            .on_conflict_do_nothing()
-            .returning(IdempotencyKeyRow.key)
+            insert_.on_conflict_do_update(
+                index_elements=[IdempotencyKeyRow.owner_id, IdempotencyKeyRow.key],
+                set_={
+                    "request_hash": insert_.excluded.request_hash,
+                    "expires_at": insert_.excluded.expires_at,
+                    "status_code": None,
+                    "response_body": None,
+                    "created_at": func.now(),
+                },
+                where=IdempotencyKeyRow.expires_at <= func.now(),
+            ).returning(IdempotencyKeyRow.key)
         )
         if inserted is not None:
             return None
@@ -643,6 +683,20 @@ class SqlIdempotencyRepository:
             status_code=row.status_code or 201,
             body=dict(row.response_body or {}),
         )
+
+    async def purge_expired(self, *, limit: int) -> int:
+        expired = (
+            select(IdempotencyKeyRow.owner_id, IdempotencyKeyRow.key)
+            .where(IdempotencyKeyRow.expires_at <= func.now())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        result = await self._session.execute(
+            delete(IdempotencyKeyRow).where(
+                tuple_(IdempotencyKeyRow.owner_id, IdempotencyKeyRow.key).in_(expired)
+            )
+        )
+        return _affected(result)
 
     async def save_response(
         self, owner_id: str, key: str, *, status_code: int, body: dict[str, object]

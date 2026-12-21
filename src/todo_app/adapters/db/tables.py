@@ -209,6 +209,14 @@ class ImportJobRow(Base):
         ),
         # At most one active sync per source: the database enforces it, so two
         # schedulers (or a double click) can't start two.
+        # At most one active parse per document: two re-uploads of a dead
+        # document can't both start a parse.
+        Index(
+            "uq_import_jobs_active_document_id",
+            "document_id",
+            unique=True,
+            postgresql_where=text(f"document_id IS NOT NULL AND {ACTIVE}"),
+        ),
         Index(
             "uq_import_jobs_active_source_id",
             "source_id",
@@ -227,5 +235,7 @@ class IdempotencyKeyRow(Base):
     status_code: Mapped[int | None]
     response_body: Mapped[dict[str, Any] | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    # After this, the key is free again and the sweeper deletes the row.
+    expires_at: Mapped[datetime]
 
-    __table_args__ = (Index("ix_idempotency_keys_created_at", "created_at"),)
+    __table_args__ = (Index("ix_idempotency_keys_expires_at", "expires_at"),)
