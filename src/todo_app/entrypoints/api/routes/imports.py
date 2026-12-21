@@ -5,10 +5,10 @@ from datetime import timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, UploadFile, status
+from fastapi import APIRouter, Query, UploadFile, status
 from fastapi.responses import JSONResponse
 
-from todo_app.domain.errors import DocumentTooLargeError, InvalidInputError
+from todo_app.domain.errors import InvalidInputError
 from todo_app.domain.models import JobKind, JobStatus
 from todo_app.entrypoints.api.deps import ContainerDep, OwnerId, Uow
 from todo_app.entrypoints.api.schemas import (
@@ -24,6 +24,7 @@ from todo_app.services import documents, jobs, sources
 
 router = APIRouter(prefix="/v1")
 CHUNK = 64 * 1024
+# Room for the multipart boundaries and part headers around the file.
 MULTIPART_OVERHEAD = 64 * 1024
 
 
@@ -42,14 +43,12 @@ async def _chunks(upload: UploadFile) -> AsyncIterator[bytes]:
     responses={200: {"description": "Already uploaded: the existing document"}},
 )
 async def upload_document(
-    request: Request, file: UploadFile, owner_id: OwnerId, container: ContainerDep
+    file: UploadFile, owner_id: OwnerId, container: ContainerDep
 ) -> JSONResponse:
+    # The size limit is enforced twice. BodySizeLimitMiddleware caps the
+    # request body (file + MULTIPART_OVERHEAD) while it is received, before
+    # FastAPI has spooled it; the service enforces the exact file size.
     settings = container.settings
-    # Reject obviously oversized uploads before reading them. The streaming
-    # check in the service is what actually enforces the limit.
-    declared = int(request.headers.get("content-length") or 0)
-    if declared > settings.max_upload_bytes + MULTIPART_OVERHEAD:
-        raise DocumentTooLargeError(settings.max_upload_bytes)
     if not file.filename:
         raise InvalidInputError("the uploaded file needs a filename")
 

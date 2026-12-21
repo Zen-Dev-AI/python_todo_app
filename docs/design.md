@@ -311,13 +311,31 @@ transactional outbox pattern; the job table *is* the outbox.
 ### Document import flow
 
 1. `POST /documents`: stream the upload to storage while computing SHA-256 and enforcing the
-   20 MB limit; sniff the real file type (not just the declared `Content-Type`).
+   20 MB limit; sniff the real file type (not just the declared `Content-Type`). The limit
+   is enforced twice (see "Upload size limit" below).
 2. Insert `documents` + `import_jobs (pending)`, commit, publish to `parse`, mark `queued`.
 3. Worker: claim the job (`queued → running`), convert with Docling to a `DoclingDocument`,
    export to Markdown.
 4. Run the `ActionItemExtractor` over the Markdown → a list of `ActionItem(title, assignee,
    due, source_line)`.
 5. Upsert tasks by `external_key`, record stats, mark `succeeded` — all in one transaction.
+
+**Upload size limit.** FastAPI's `UploadFile` reads and spools the whole multipart body
+(into memory, then a temp file) *before* the route runs, so a check in the route comes after
+the bytes are already on the server; and a chunked request has no `Content-Length` to check
+up front. So the limit is enforced while the body is received, by `BodySizeLimitMiddleware`
+(`entrypoints/api/middleware.py`): it wraps the ASGI `receive` and counts bytes for `POST
+/v1/documents`. A declared `Content-Length` over the limit gets `413` without reading
+anything; otherwise reading stops at the limit (20 MB + 64 KB for the multipart framing) and
+the client gets a problem-JSON `413` with `Connection: close`. The service then enforces the
+exact file size while it streams the file to storage.
+
+Why a middleware and not a streaming multipart parser on `request.stream()` (the other
+option): the middleware is ~60 lines, keeps FastAPI's form parsing and OpenAPI schema, and
+bounds what is buffered, which is the security problem. The cost is one extra copy: the file
+is spooled by Starlette and then copied to storage. Streaming straight to storage would save
+that copy (and disk space on the API host) for big uploads, at the price of owning the
+multipart parsing; worth it if uploads grow well past 20 MB.
 
 **Extraction rules (v1):** Markdown checkboxes (`- [ ] ...`), lines starting with `TODO:`,
 `Action:` or `AI:`, list items under an "Action items" / "Next steps" heading, and
@@ -375,7 +393,7 @@ worker process (prefork pool: one task per process, so blocking is fine there).
 | GitHub rate limit | `403` / `429` | Honour `x-ratelimit-reset` / `Retry-After`; ETags keep steady-state usage near zero | — |
 | DB connection exhaustion | Requests wait on the pool, then time out | Bounded pool sizes, `pool_timeout` → `503` with `Retry-After` instead of hanging; connection budget in section 3, set in `compose.yaml` ([postmortem](postmortems/2026-12-db-connection-budget.md)) | ✔ |
 | Postgres down | Everything that writes fails | `/readyz` fails; API returns `503`; workers' tasks fail and retry with backoff | — |
-| Huge or malicious upload | Memory, disk, zip bomb in a DOCX | Streamed upload with 20 MB cap; file-type sniffing; parse time and memory limits | — |
+| Huge or malicious upload | Memory, disk, zip bomb in a DOCX | Body cut off at 20 MB + 64 KB *while it is received*, chunked uploads included (`BodySizeLimitMiddleware`); exact 20 MB cap while streaming to storage; file-type sniffing; parse time and memory limits | ✔ (tests) |
 | Slow client upload | Holds an API worker | Async API: an upload in progress doesn't block other requests | — |
 
 ## 8. Key decisions and trade-offs

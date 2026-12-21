@@ -28,7 +28,10 @@ from todo_app.adapters.storage.local import LocalFileStorage
 from todo_app.config import Settings, get_settings
 from todo_app.entrypoints.api.deps import Container
 from todo_app.entrypoints.api.errors import install_error_handlers
-from todo_app.entrypoints.api.middleware import RequestContextMiddleware
+from todo_app.entrypoints.api.middleware import (
+    BodySizeLimitMiddleware,
+    RequestContextMiddleware,
+)
 from todo_app.entrypoints.api.routes import health, imports, tasks
 from todo_app.logs import configure_logging
 
@@ -86,6 +89,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(imports.router)
     telemetry.instrument_app(app)
+    upload_limit = settings.max_upload_bytes + imports.MULTIPART_OVERHEAD
+    app.add_middleware(
+        BodySizeLimitMiddleware, limits={("POST", "/v1/documents"): upload_limit}
+    )
     # Added last so it runs first (outermost): every log line, including the
     # error handlers', has the request ID.
     app.add_middleware(RequestContextMiddleware)

@@ -1,11 +1,12 @@
 """Documents, jobs and sources over HTTP."""
 
+from collections.abc import AsyncIterator
 from http import HTTPStatus
 
 import pytest
 from httpx import AsyncClient
 
-from tests.fakes import FakePublisher
+from tests.fakes import FakePublisher, MemoryStorage
 
 pytestmark = pytest.mark.anyio
 NOTES = b"# Notes\n\n- [ ] Send the deck\nTODO: book a room\n"
@@ -118,3 +119,32 @@ async def test_sources_crud_and_sync(
     assert (
         await client.delete(f"/v1/sources/{source['id']}")
     ).status_code == HTTPStatus.NOT_FOUND
+
+
+async def test_an_oversized_chunked_upload_is_cut_off(
+    client: AsyncClient, storage: MemoryStorage
+) -> None:
+    """No Content-Length: the limit must hold while the body arrives."""
+    sent = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal sent
+        yield (
+            b"--b0undary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="big.md"\r\n\r\n'
+        )
+        for _ in range(40 * 16):  # 40 MB in 64 KB chunks: twice the limit
+            sent += 65_536
+            yield b"x" * 65_536
+        yield b"\r\n--b0undary--\r\n"
+
+    response = await client.post(
+        "/v1/documents",
+        content=body(),
+        headers={"content-type": "multipart/form-data; boundary=b0undary"},
+    )
+
+    assert response.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+    assert response.headers["content-type"] == "application/problem+json"
+    assert sent < 21 * 1024 * 1024  # stopped near the limit, not at 40 MB
+    assert storage.files == {}
