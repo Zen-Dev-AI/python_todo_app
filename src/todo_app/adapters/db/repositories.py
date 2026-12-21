@@ -6,7 +6,7 @@ the database decides atomically, so two workers can't both win.
 """
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, cast
 from uuid import UUID
 
@@ -14,9 +14,11 @@ from sqlalchemy import (
     CursorResult,
     Result,
     and_,
+    case,
     delete,
     func,
     insert,
+    literal,
     literal_column,
     or_,
     select,
@@ -464,22 +466,27 @@ class SqlJobRepository:
             job_id, from_=JobStatus.PENDING, status=JobStatus.QUEUED.value
         )
 
-    async def claim(
-        self, job_id: UUID, *, lease_until: datetime, take_over: bool = False
-    ) -> ImportJob | None:
-        # The WHERE on status is the lock: if two workers receive the same
-        # message, exactly one UPDATE matches. "pending" is claimable too: a
-        # worker can receive the message before the publisher has marked the
-        # job queued. "running" only with take_over (see JobRepository.claim).
-        claimable = [JobStatus.PENDING.value, JobStatus.QUEUED.value]
-        if take_over:
-            claimable.append(JobStatus.RUNNING.value)
+    async def claim(self, job_id: UUID, *, lease_until: datetime) -> ImportJob | None:
+        # The WHERE is the lock: if two workers receive the same message,
+        # exactly one UPDATE matches. A pending job is claimable when it has
+        # never run (its message can arrive before the publisher marks it
+        # queued) or its backoff is over; a message for a job still waiting
+        # out a retry delay is a stale duplicate and does nothing.
         row = await self._session.scalar(
             update(ImportJobRow)
             .where(
                 ImportJobRow.id == job_id,
-                ImportJobRow.status.in_(claimable),
                 ImportJobRow.attempts < ImportJobRow.max_attempts,
+                or_(
+                    ImportJobRow.status == JobStatus.QUEUED.value,
+                    and_(
+                        ImportJobRow.status == JobStatus.PENDING.value,
+                        or_(
+                            ImportJobRow.attempts == 0,
+                            ImportJobRow.available_at <= func.now(),
+                        ),
+                    ),
+                ),
             )
             .values(
                 status=JobStatus.RUNNING.value,
@@ -492,61 +499,68 @@ class SqlJobRepository:
         )
         return _job(row) if row else None
 
-    async def succeed(self, job_id: UUID, *, stats: dict[str, int]) -> None:
-        await self._transition(
-            job_id,
-            from_=JobStatus.RUNNING,
-            status=JobStatus.SUCCEEDED.value,
-            stats=stats,
-            error_code=None,
-            error_detail=None,
-            lease_expires_at=None,
-            finished_at=func.now(),
-        )
+    def _running(self, job_id: UUID, attempt: int | None) -> list[Any]:
+        """WHERE for "this attempt still owns the job"."""
+        where = [
+            ImportJobRow.id == job_id,
+            ImportJobRow.status == JobStatus.RUNNING.value,
+        ]
+        if attempt is not None:
+            where.append(ImportJobRow.attempts == attempt)
+        return where
 
-    async def retry_later(
-        self,
-        job_id: UUID,
-        *,
-        available_at: datetime,
-        error_code: str,
-        error_detail: str,
-    ) -> None:
-        await self._transition(
-            job_id,
-            from_=JobStatus.RUNNING,
-            status=JobStatus.PENDING.value,
-            available_at=available_at,
-            error_code=error_code,
-            error_detail=error_detail[:2000],
-            lease_expires_at=None,
-        )
-
-    async def kill(self, job_id: UUID, *, error_code: str, error_detail: str) -> None:
-        await self._session.execute(
+    async def succeed(
+        self, job_id: UUID, *, attempt: int, stats: dict[str, int]
+    ) -> bool:
+        result = await self._session.execute(
             update(ImportJobRow)
-            .where(
-                ImportJobRow.id == job_id,
-                ImportJobRow.status.in_(
-                    [
-                        s.value
-                        for s in (
-                            JobStatus.PENDING,
-                            JobStatus.QUEUED,
-                            JobStatus.RUNNING,
-                        )
-                    ]
-                ),
-            )
+            .where(*self._running(job_id, attempt))
             .values(
-                status=JobStatus.DEAD.value,
-                error_code=error_code,
-                error_detail=error_detail[:2000],
+                status=JobStatus.SUCCEEDED.value,
+                stats=stats,
+                error_code=None,
+                error_detail=None,
                 lease_expires_at=None,
                 finished_at=func.now(),
                 updated_at=func.now(),
             )
         )
+        return _affected(result) == 1
+
+    async def fail_attempt(
+        self,
+        job_id: UUID,
+        *,
+        attempt: int | None,
+        error_code: str,
+        error_detail: str,
+        retryable: bool,
+        available_at: datetime | None,
+    ) -> JobStatus | None:
+        # One statement decides "retry later or dead" from the row itself, so
+        # a worker, the sweeper and a redelivery can't disagree about the
+        # attempt count. CASE evaluates against the row before the update.
+        retry = and_(
+            literal(retryable), ImportJobRow.attempts < ImportJobRow.max_attempts
+        )
+        when = available_at if available_at is not None else func.now()
+        status = await self._session.scalar(
+            update(ImportJobRow)
+            .where(*self._running(job_id, attempt))
+            .values(
+                status=case(
+                    (retry, JobStatus.PENDING.value), else_=JobStatus.DEAD.value
+                ),
+                available_at=case((retry, when), else_=ImportJobRow.available_at),
+                finished_at=case((retry, None), else_=func.now()),
+                error_code=error_code,
+                error_detail=error_detail[:2000],
+                lease_expires_at=None,
+                updated_at=func.now(),
+            )
+            .returning(ImportJobRow.status)
+        )
+        return JobStatus(status) if status is not None else None
 
     async def due_for_publish(self, now: datetime, *, limit: int) -> list[ImportJob]:
         rows = await self._session.scalars(
@@ -592,33 +606,6 @@ class SqlJobRepository:
 
     async def touch_queued(self, job_id: UUID) -> None:
         await self._transition(job_id, from_=JobStatus.QUEUED)
-
-    async def release_expired(self, job: ImportJob, *, now: datetime) -> None:
-        """A running job whose worker died: back to pending, or dead if out of attempts."""
-        if job.attempts >= job.max_attempts:
-            await self.kill(
-                job.id,
-                error_code="worker_lost",
-                error_detail=f"the worker died or hung on all {job.attempts} attempts",
-            )
-            return
-        await self._session.execute(
-            update(ImportJobRow)
-            .where(
-                and_(
-                    ImportJobRow.id == job.id,
-                    ImportJobRow.status == JobStatus.RUNNING.value,
-                )
-            )
-            .values(
-                status=JobStatus.PENDING.value,
-                available_at=now + timedelta(seconds=5),
-                error_code="worker_lost",
-                error_detail="the worker died or hung; retrying",
-                lease_expires_at=None,
-                updated_at=func.now(),
-            )
-        )
 
     async def count_by_status(self) -> dict[tuple[JobKind, JobStatus], int]:
         rows = await self._session.execute(

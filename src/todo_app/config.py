@@ -7,9 +7,9 @@ ECS or Kubernetes. A local ``.env`` file is read too, for convenience.
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     # Redis (Celery broker).
     redis_url: str = "redis://localhost:6380/0"
     broker_publish_timeout_s: float = Field(default=2.0, gt=0)
+    # Redis gives an unacknowledged message to another worker after this long.
+    # Must exceed every task's hard time limit (checked below).
+    broker_visibility_timeout_s: int = Field(default=3600, gt=0)
 
     # Uploads.
     storage_dir: Path = Path("data/uploads")
@@ -53,9 +56,11 @@ class Settings(BaseSettings):
     # A job "queued" this long without being claimed is published again: its
     # message was probably lost (Redis restarted without persistence).
     job_requeue_after_s: int = Field(default=600, ge=60)
-    parse_soft_time_limit_s: int = 300
+    # Soft: Celery raises SoftTimeLimitExceeded; the job body's own deadline
+    # is 5 s earlier (worker/tasks.py). Hard: Celery kills the process.
+    parse_soft_time_limit_s: int = Field(default=300, ge=10)
     parse_time_limit_s: int = 360
-    sync_soft_time_limit_s: int = 120
+    sync_soft_time_limit_s: int = Field(default=120, ge=10)
     sync_time_limit_s: int = 150
 
     # GitHub sync.
@@ -72,6 +77,28 @@ class Settings(BaseSettings):
     # Share of traces kept, decided at the root span and followed by every
     # service in the trace. Spans cost API CPU (see docs/load-test.md).
     otel_trace_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _check_time_limits(self) -> Self:
+        """soft < hard < visibility timeout, for every task.
+
+        A redelivered message only proves its worker died (so a redelivery may
+        take over the job) if no live task can hold a message that long.
+        """
+        for name, soft, hard in (
+            ("parse", self.parse_soft_time_limit_s, self.parse_time_limit_s),
+            ("sync", self.sync_soft_time_limit_s, self.sync_time_limit_s),
+        ):
+            if not soft < hard:
+                msg = f"{name}: soft time limit {soft}s must be below the hard {hard}s"
+                raise ValueError(msg)
+            if hard >= self.broker_visibility_timeout_s:
+                msg = (
+                    f"{name}: time limit {hard}s must be below the broker "
+                    f"visibility timeout {self.broker_visibility_timeout_s}s"
+                )
+                raise ValueError(msg)
+        return self
 
 
 @lru_cache(maxsize=1)

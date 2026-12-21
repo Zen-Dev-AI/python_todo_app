@@ -14,7 +14,7 @@ from todo_app.adapters.parsing.extractor import RuleBasedExtractor
 from todo_app.domain.errors import DocumentParseError
 from todo_app.domain.models import ImportJob, JobKind, JobStatus, TaskSource
 from todo_app.services import documents, jobs
-from todo_app.services.ports import TaskFilter
+from todo_app.services.ports import TaskFilter, UnitOfWork
 
 pytestmark = pytest.mark.anyio
 
@@ -33,6 +33,24 @@ LIMITS = documents.UploadLimits(
     max_bytes=1_000_000, max_attempts=3, publish_grace=timedelta(seconds=30)
 )
 LEASE = timedelta(minutes=5)
+POLICY = jobs.AttemptPolicy(lease=LEASE, time_limit_s=30, prefix="parse")
+BOOM = jobs.Failure(code="boom", detail="boom", retryable=True)
+
+
+async def parse(
+    uow_factory: SqlUnitOfWorkFactory,
+    storage: MemoryStorage,
+    job_id: UUID,
+    parser: TextParser | None = None,
+) -> jobs.AttemptResult | None:
+    return await documents.parse_document(
+        uow_factory,
+        storage,
+        parser or TextParser(),
+        RuleBasedExtractor(),
+        job_id,
+        policy=POLICY,
+    )
 
 
 async def submit(
@@ -143,13 +161,11 @@ async def test_parse_creates_tasks_and_is_idempotent(
     result = await submit(uow_factory, storage, publisher)
     assert result.job is not None
 
-    claimed = await documents.start_parse(
-        uow_factory, storage, result.job.id, lease=LEASE
-    )
-    assert claimed is not None
-    tasks = documents.extract_tasks(claimed, TextParser(), RuleBasedExtractor())
-    stats = await documents.finish_parse(uow_factory, claimed, tasks)
+    attempt = await parse(uow_factory, storage, result.job.id)
 
+    assert attempt is not None
+    assert attempt.outcome == "succeeded"
+    stats = (await job(uow_factory, result.job.id)).stats
     assert stats == {"items": 3, "created": 3, "updated": 0}
     async with uow_factory() as uow:
         saved = await uow.tasks.page(
@@ -169,6 +185,9 @@ async def test_parse_creates_tasks_and_is_idempotent(
 
     # Running the same job's work again (a duplicate delivery that got past
     # the claim) upserts: nothing new.
+    tasks = documents.extract_tasks(
+        result.document, result.job.id, NOTES, TextParser(), RuleBasedExtractor()
+    )
     async with uow_factory() as uow:
         stats_again = await uow.tasks.upsert_external(tasks)
         await uow.commit()
@@ -207,11 +226,7 @@ async def test_retryable_failure_then_dead(
     for attempt in range(1, 4):
         claimed = await jobs.claim(uow_factory, job_id, lease=LEASE)
         assert claimed is not None, f"attempt {attempt} not claimable"
-        outcomes.append(
-            await jobs.fail(
-                uow_factory, claimed, error_code="boom", detail="boom", retryable=True
-            )
-        )
+        outcomes.append(await jobs.fail(uow_factory, claimed, BOOM))
         current = await job(uow_factory, job_id)
         if current.status == JobStatus.PENDING:
             assert current.available_at > datetime.now(UTC)
@@ -234,23 +249,15 @@ async def test_non_retryable_failure_is_dead_at_once(
 ) -> None:
     result = await submit(uow_factory, storage, publisher)
     assert result.job is not None
-    claimed = await documents.start_parse(
-        uow_factory, storage, result.job.id, lease=LEASE
-    )
-    assert claimed is not None
-    with pytest.raises(DocumentParseError):
-        documents.extract_tasks(
-            claimed,
-            TextParser(fail_with=DocumentParseError("bad")),
-            RuleBasedExtractor(),
-        )
-    await jobs.fail(
+    attempt = await parse(
         uow_factory,
-        claimed.job,
-        error_code="document_parse_failed",
-        detail="bad",
-        retryable=False,
+        storage,
+        result.job.id,
+        TextParser(fail_with=DocumentParseError("bad")),
     )
+    assert attempt is not None
+    assert attempt.outcome == "failed"
+    assert (await job(uow_factory, result.job.id)).error_code == "document_parse_failed"
     assert (await job(uow_factory, result.job.id)).status == JobStatus.DEAD
 
 
@@ -273,7 +280,9 @@ async def test_sweeper_releases_expired_leases_then_kills(
         state = await job(uow_factory, job_id)
         if attempt < 3:
             assert state.status == JobStatus.PENDING
-            now += timedelta(seconds=10)
+            # The same backoff as any failed attempt, not a fixed delay.
+            assert state.available_at > now + timedelta(seconds=10)
+            now += jobs.retry_delay(attempt) * 2
             assert (await jobs.sweep(uow_factory, publisher, now=now)).published == 1
         else:
             assert state.status == JobStatus.DEAD
@@ -316,7 +325,9 @@ async def test_redelivery_of_a_finished_job_is_ignored(
     assert result.job is not None
     claimed = await jobs.claim(uow_factory, result.job.id, lease=LEASE)
     assert claimed is not None
-    await jobs.succeed(uow_factory, claimed, {"items": 0})
+    async with uow_factory() as uow:
+        assert await uow.jobs.succeed(claimed.id, attempt=1, stats={"items": 0})
+        await uow.commit()
 
     assert (
         await jobs.claim(uow_factory, result.job.id, lease=LEASE, redelivered=True)
@@ -343,3 +354,83 @@ async def test_job_kind_counts(
     async with uow_factory() as uow:
         counts = await uow.jobs.count_by_status()
     assert counts == {(JobKind.DOCUMENT_PARSE, JobStatus.QUEUED): 1}
+
+
+# --- One attempt runner (review findings 2 and 4) --------------------------------
+
+
+async def test_missing_document_fails_once_with_its_error_code(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    """The stored file is gone: a permanent failure, recorded at once (not a
+    crash left to the lease, then three retries ending "worker_lost")."""
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    storage.files.clear()
+
+    attempt = await parse(uow_factory, storage, result.job.id)
+
+    assert attempt is not None
+    assert attempt.outcome == "failed"
+    final = await job(uow_factory, result.job.id)
+    assert (final.status, final.attempts, final.error_code) == (
+        JobStatus.DEAD,
+        1,
+        "document_file_missing",
+    )
+
+
+async def test_a_message_during_backoff_does_nothing(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    claimed = await jobs.claim(uow_factory, result.job.id, lease=LEASE)
+    assert claimed is not None
+    assert await jobs.fail(uow_factory, claimed, BOOM) == JobStatus.PENDING
+
+    # A duplicate of the old message arrives while the retry waits.
+    assert await jobs.claim(uow_factory, result.job.id, lease=LEASE) is None
+    state = await job(uow_factory, result.job.id)
+    assert (state.status, state.attempts) == (JobStatus.PENDING, 1)
+
+
+async def test_a_stale_attempt_cannot_finish_the_job(
+    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+) -> None:
+    """Attempt 1 is slow; a redelivery takes the job over as attempt 2. When
+    attempt 1 finally finishes, it must not mark the job done or write tasks."""
+    result = await submit(uow_factory, storage, publisher)
+    assert result.job is not None
+    job_id = result.job.id
+
+    async def slow_body(claimed: ImportJob) -> jobs.Completion:
+        taken = await jobs.claim(uow_factory, job_id, lease=LEASE, redelivered=True)
+        assert taken is not None
+        assert taken.attempts == 2
+
+        async def complete(uow: UnitOfWork) -> dict[str, int]:
+            await uow.tasks.upsert_external(
+                documents.extract_tasks(
+                    result.document,
+                    claimed.id,
+                    NOTES,
+                    TextParser(),
+                    RuleBasedExtractor(),
+                )
+            )
+            return {"items": 3}
+
+        return complete
+
+    attempt = await jobs.run_attempt(uow_factory, job_id, slow_body, policy=POLICY)
+
+    assert attempt is not None
+    assert attempt.outcome == "superseded"
+    state = await job(uow_factory, job_id)
+    assert (state.status, state.attempts) == (JobStatus.RUNNING, 2)
+    async with uow_factory() as uow:
+        assert await uow.tasks.page("alice", TaskFilter(), limit=10, after=None) == []
+    # Its failure can't land either.
+    assert await jobs.fail(uow_factory, attempt.job, BOOM) is None
+    assert (await job(uow_factory, job_id)).status == JobStatus.RUNNING

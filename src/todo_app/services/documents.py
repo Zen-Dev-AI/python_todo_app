@@ -1,11 +1,15 @@
 """Document import: upload, then (in a worker) parse, extract and save tasks.
 
-The worker side is split in three so the CPU-heavy middle step runs as plain
-synchronous code, outside any event loop:
+The worker runs a parse job through ``jobs.run_attempt``, which claims it and
+records the outcome; ``parse_document`` supplies the body:
 
-1. ``start_parse`` (async): claim the job, load the document and its bytes.
+1. Load the document row and its stored bytes.
 2. ``extract_tasks`` (sync, CPU): Docling → Markdown → action items → tasks.
-3. ``finish_parse`` (async): upsert the tasks and mark the job succeeded.
+   It blocks the event loop on purpose: a worker process runs one job at a
+   time, and Celery's soft time limit (a signal) can only interrupt Python
+   code that is running, which this is.
+3. Upsert the tasks; ``run_attempt`` marks the job succeeded in the same
+   transaction.
 """
 
 import hashlib
@@ -189,49 +193,60 @@ async def get_document(
 # --- Worker side -----------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class ClaimedParse:
-    job: ImportJob
-    document: Document
-    data: bytes
-
-
-async def start_parse(
+async def parse_document(
     uow_factory: UnitOfWorkFactory,
     storage: FileStorage,
+    parser: DocumentParser,
+    extractor: ActionItemExtractor,
     job_id: UUID,
     *,
-    lease: timedelta,
+    policy: jobs.AttemptPolicy,
     redelivered: bool = False,
-) -> ClaimedParse | None:
-    job = await jobs.claim(uow_factory, job_id, lease=lease, redelivered=redelivered)
-    if job is None:
-        return None
-    assert job.document_id is not None
-    async with uow_factory() as uow:
-        document = await uow.documents.get(job.owner_id, job.document_id)
-    if document is None:
-        raise DocumentNotFoundError(job.document_id)
-    return ClaimedParse(job, document, await storage.read(document.storage_key))
+) -> jobs.AttemptResult | None:
+    async def body(job: ImportJob) -> jobs.Completion:
+        assert job.document_id is not None
+        async with uow_factory() as uow:
+            document = await uow.documents.get(job.owner_id, job.document_id)
+        if document is None:  # deleted since: not retryable
+            raise DocumentNotFoundError(job.document_id)
+        data = await storage.read(document.storage_key)  # StoredFileMissingError
+        tasks = extract_tasks(document, job.id, data, parser, extractor)
+
+        async def complete(uow: UnitOfWork) -> dict[str, int]:
+            stats = await uow.tasks.upsert_external(tasks)
+            return {
+                "items": len(tasks),
+                "created": stats.created,
+                "updated": stats.updated,
+            }
+
+        return complete
+
+    return await jobs.run_attempt(
+        uow_factory, job_id, body, policy=policy, redelivered=redelivered
+    )
 
 
 def extract_tasks(
-    claimed: ClaimedParse, parser: DocumentParser, extractor: ActionItemExtractor
+    document: Document,
+    job_id: UUID,
+    data: bytes,
+    parser: DocumentParser,
+    extractor: ActionItemExtractor,
 ) -> list[Task]:
-    """Synchronous and CPU-bound: runs in the worker process, not on an event loop."""
-    markdown = parser.to_markdown(claimed.document.filename, claimed.data)
-    items = extractor.extract(markdown, reference=claimed.document.created_at)
-    doc, job = claimed.document, claimed.job
+    """Synchronous and CPU-bound: Markdown, then action items, then tasks."""
+    markdown = parser.to_markdown(document.filename, data)
+    items = extractor.extract(markdown, reference=document.created_at)
     return [
         Task(
-            owner_id=doc.owner_id,
+            owner_id=document.owner_id,
             title=item.title,
-            description=_describe(item.assignee, doc.filename, item.line),
+            description=_describe(item.assignee, document.filename, item.line),
             # A due date becomes 17:00 UTC that day: the end of a working day.
             due_at=datetime.combine(item.due, time(17), UTC) if item.due else None,
             source=TaskSource.DOCUMENT,
-            external_key=f"document:{doc.sha256}:{index}",
-            import_job_id=job.id,
+            external_key=f"document:{document.sha256}:{index}",
+            import_job_id=job_id,
         )
         for index, item in enumerate(items)
     ]
@@ -242,19 +257,3 @@ def _describe(assignee: str | None, filename: str, line: int) -> str:
     if assignee:
         parts.insert(0, f"Assignee: {assignee}.")
     return " ".join(parts)
-
-
-async def finish_parse(
-    uow_factory: UnitOfWorkFactory, claimed: ClaimedParse, tasks: list[Task]
-) -> dict[str, int]:
-    async with uow_factory() as uow:
-        stats = await uow.tasks.upsert_external(tasks)
-        result = {
-            "items": len(tasks),
-            "created": stats.created,
-            "updated": stats.updated,
-        }
-        await uow.jobs.succeed(claimed.job.id, stats=result)
-        await uow.commit()
-    log.info("document_parsed", job_id=str(claimed.job.id), **result)
-    return result

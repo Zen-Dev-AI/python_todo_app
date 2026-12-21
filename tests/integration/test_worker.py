@@ -112,6 +112,22 @@ def test_parse_task_failures(
     assert (failed.status, failed.error_code) == (status, code)
 
 
+def test_parse_task_with_a_missing_file_fails_at_once(rt: WorkerRuntime) -> None:
+    """Regression: the load step ran outside the failure handling, so a lost
+    file crashed the task and the job sat "running" until its lease expired."""
+    submitted = submit(rt)
+    for path in Path(rt.settings.storage_dir).rglob("*"):
+        if path.is_file():
+            path.unlink()
+    tasks.parse_document.run(str(submitted.id))
+    failed = job(rt, submitted.id)
+    assert (failed.status, failed.attempts, failed.error_code) == (
+        JobStatus.DEAD,
+        1,
+        "document_file_missing",
+    )
+
+
 @respx.mock
 def test_sync_task(rt: WorkerRuntime) -> None:
     respx.get("https://gh.test/repos/acme/api/issues").mock(

@@ -11,6 +11,7 @@ A long-lived runner keeps one loop, so the pools are reused across tasks.
 """
 
 import asyncio
+import contextlib
 import contextvars
 import sys
 import time
@@ -71,9 +72,22 @@ class WorkerRuntime:
         ``context=copy_context()`` matters: without it, ``Runner.run`` uses a
         context it copied *once*, on its first run. Every later task would then
         see the first task's contextvars: its job ID in the logs and its trace
-        as the parent span.
+        as the parent span. (We create the task ourselves, with a fresh copy.)
         """
-        return self.runner.run(coro, context=contextvars.copy_context())
+        loop = self.runner.get_loop()
+        task = loop.create_task(coro, context=contextvars.copy_context())
+        try:
+            return loop.run_until_complete(task)
+        except BaseException:
+            # Something raised *out of the loop* while the task waited on I/O:
+            # Celery's soft time limit is a signal, and its exception surfaces
+            # wherever the main thread is. The task is still pending, and would
+            # resume during the next task's run. Cancel it and let it unwind.
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    loop.run_until_complete(task)
+            raise
 
     @property
     def resources(self) -> Resources:

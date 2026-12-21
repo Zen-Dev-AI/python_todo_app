@@ -94,3 +94,23 @@ def test_visibility_timeout_outlasts_every_task_time_limit() -> None:
     visibility = app.conf.broker_transport_options["visibility_timeout"]
     assert visibility > settings.parse_time_limit_s
     assert visibility > settings.sync_time_limit_s
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"parse_time_limit_s": 4000}, "visibility timeout"),
+        ({"broker_visibility_timeout_s": 150}, "visibility timeout"),
+        ({"sync_soft_time_limit_s": 150}, "below the hard"),
+    ],
+)
+def test_time_limits_must_fit_inside_the_visibility_timeout(
+    overrides: dict[str, int], message: str
+) -> None:
+    from todo_app.adapters.queue import create_celery
+    from todo_app.config import Settings
+
+    with pytest.raises(ValueError, match=message):
+        Settings.model_validate(overrides)
+    app = create_celery(Settings(broker_visibility_timeout_s=1234))
+    assert app.conf.broker_transport_options["visibility_timeout"] == 1234

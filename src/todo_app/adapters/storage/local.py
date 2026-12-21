@@ -9,6 +9,8 @@ from pathlib import Path, PurePosixPath
 
 import anyio
 
+from todo_app.domain.errors import StoredFileMissingError
+
 
 class LocalFileStorage:
     def __init__(self, root: Path) -> None:
@@ -30,7 +32,10 @@ class LocalFileStorage:
                 await file.write(chunk)
 
     async def read(self, key: str) -> bytes:
-        return await anyio.Path(self._path(key)).read_bytes()
+        try:
+            return await anyio.Path(self._path(key)).read_bytes()
+        except FileNotFoundError as exc:
+            raise StoredFileMissingError(key) from exc
 
     async def move(self, src: str, dst: str) -> None:
         target = anyio.Path(self._path(dst))

@@ -8,7 +8,7 @@ from tests.conftest import chunks_of
 from tests.fakes import FakePublisher, MemoryStorage
 from todo_app.domain.errors import DocumentTooLargeError, UnsupportedDocumentError
 from todo_app.domain.models import DocumentType
-from todo_app.services import documents
+from todo_app.services import documents, jobs
 from todo_app.services.ports import UnitOfWork
 
 
@@ -107,7 +107,15 @@ def test_timeouts_are_found_inside_wrapped_errors() -> None:
     from celery.exceptions import SoftTimeLimitExceeded
 
     from todo_app.domain.errors import DocumentParseError
-    from todo_app.entrypoints.worker.tasks import classify_parse_failure
+    from todo_app.services.jobs import classify_failure
+
+    def classify_parse_failure(exc: Exception, limit: float) -> jobs.Failure:
+        return classify_failure(
+            exc,
+            prefix="parse",
+            time_limit_s=limit,
+            timeout_types=(SoftTimeLimitExceeded,),
+        )
 
     def wrapped(*, explicit: bool) -> Exception:
         try:

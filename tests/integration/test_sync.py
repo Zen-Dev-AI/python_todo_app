@@ -1,11 +1,13 @@
 """GitHub sync against real Postgres, with a fake issue source."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TypedDict
 from uuid import UUID
 
 import pytest
 import time_machine
+from celery.exceptions import SoftTimeLimitExceeded
 
 from tests.fakes import FakeIssueSource, FakePublisher
 from todo_app.adapters.db.session import SqlUnitOfWorkFactory
@@ -16,11 +18,16 @@ from todo_app.domain.errors import (
     UpstreamNotFoundError,
 )
 from todo_app.domain.models import ImportJob, JobStatus, Source, TaskSource, TaskStatus
-from todo_app.services import sources
+from todo_app.services import jobs, sources
 from todo_app.services.ports import Issue, TaskFilter
 
 pytestmark = pytest.mark.anyio
-LEASE = timedelta(minutes=5)
+POLICY = jobs.AttemptPolicy(
+    lease=timedelta(minutes=5),
+    time_limit_s=30,
+    prefix="sync",
+    timeout_types=(SoftTimeLimitExceeded, TimeoutError),
+)
 GRACE = timedelta(seconds=30)
 T0 = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -71,9 +78,10 @@ async def test_sync_creates_then_updates_tasks(
     issues.issues = [issue(1), issue(2, minutes=5, closed=True)]
 
     job = await request(uow_factory, publisher, source)
-    outcome = await sources.run_sync(uow_factory, issues, job.id, lease=LEASE)
+    attempt = await sources.run_sync(uow_factory, issues, job.id, policy=POLICY)
 
-    assert outcome == "succeeded"
+    assert attempt is not None
+    assert attempt.outcome == "succeeded"
     assert (await get_job(uow_factory, job.id)).stats == {
         "issues": 2,
         "created": 2,
@@ -95,7 +103,7 @@ async def test_sync_creates_then_updates_tasks(
 
     # Second sync: same ETag → 304, nothing to do, cursor unchanged.
     job2 = await request(uow_factory, publisher, source)
-    await sources.run_sync(uow_factory, issues, job2.id, lease=LEASE)
+    await sources.run_sync(uow_factory, issues, job2.id, policy=POLICY)
     assert (await get_job(uow_factory, job2.id)).stats["not_modified"] == 1
     assert issues.calls[-1] == ("acme/api", T0 + timedelta(minutes=5), '"v1"')
 
@@ -103,7 +111,7 @@ async def test_sync_creates_then_updates_tasks(
     issues.issues = [issue(1, minutes=9, closed=True), issue(2, minutes=5, closed=True)]
     issues.etag = '"v2"'
     job3 = await request(uow_factory, publisher, source)
-    await sources.run_sync(uow_factory, issues, job3.id, lease=LEASE)
+    await sources.run_sync(uow_factory, issues, job3.id, policy=POLICY)
     stats = (await get_job(uow_factory, job3.id)).stats
     assert (stats["created"], stats["updated"]) == (0, 1)
 
@@ -131,7 +139,9 @@ async def test_enqueue_due_syncs(
     # Already has an active job: not enqueued again.
     assert await sources.enqueue_due_syncs(uow_factory, publisher, **kwargs) == 0
 
-    await sources.run_sync(uow_factory, issues, publisher.published[0].id, lease=LEASE)
+    await sources.run_sync(
+        uow_factory, issues, publisher.published[0].id, policy=POLICY
+    )
     # Just synced: not due.
     assert await sources.enqueue_due_syncs(uow_factory, publisher, **kwargs) == 0
     del source
@@ -150,7 +160,9 @@ async def test_a_failing_source_waits_a_full_interval(
     }
     assert await sources.enqueue_due_syncs(uow_factory, publisher, **kwargs) == 1
     issues.error = UpstreamError("502")
-    await sources.run_sync(uow_factory, issues, publisher.published[0].id, lease=LEASE)
+    await sources.run_sync(
+        uow_factory, issues, publisher.published[0].id, policy=POLICY
+    )
     assert (await get_job(uow_factory, publisher.published[0].id)).status == (
         JobStatus.DEAD
     )
@@ -182,9 +194,10 @@ async def test_upstream_errors(
     issues.error = error
     job = await request(uow_factory, publisher, source)
 
-    outcome = await sources.run_sync(uow_factory, issues, job.id, lease=LEASE)
+    attempt = await sources.run_sync(uow_factory, issues, job.id, policy=POLICY)
 
-    assert outcome == (
+    assert attempt is not None
+    assert attempt.outcome == (
         "rate_limited" if isinstance(error, RateLimitedError) else "failed"
     )
     after = await get_job(uow_factory, job.id)
@@ -201,5 +214,49 @@ async def test_deleted_source_kills_job(
     job = await request(uow_factory, publisher, source)
     await sources.delete_source(uow_factory(), "alice", source.id)
     # Deleting the source cascades to its jobs, so there's nothing to claim.
-    assert await sources.run_sync(uow_factory, issues, job.id, lease=LEASE) is None
+    assert await sources.run_sync(uow_factory, issues, job.id, policy=POLICY) is None
     assert issues.calls == []
+
+
+async def test_a_database_error_is_recorded_as_a_failure(
+    uow_factory: SqlUnitOfWorkFactory, publisher: FakePublisher, issues: FakeIssueSource
+) -> None:
+    """Postgres rejects the upsert (text can't hold NUL bytes). The attempt is
+    recorded as failed and retried, not left "running" until its lease ends."""
+    source = await add_source(uow_factory)
+    issues.issues = [replace(issue(1), title="bad\x00title")]
+    job = await request(uow_factory, publisher, source)
+
+    attempt = await sources.run_sync(uow_factory, issues, job.id, policy=POLICY)
+
+    assert attempt is not None
+    assert attempt.outcome == "failed"
+    after = await get_job(uow_factory, job.id)
+    assert (after.status, after.error_code) == (JobStatus.PENDING, "sync_error")
+    assert after.lease_expires_at is None
+
+
+@pytest.mark.parametrize("how", ["soft_time_limit", "deadline"])
+async def test_a_sync_timeout_is_recorded_as_timeout(
+    uow_factory: SqlUnitOfWorkFactory,
+    publisher: FakePublisher,
+    issues: FakeIssueSource,
+    how: str,
+) -> None:
+    source = await add_source(uow_factory)
+    policy = POLICY
+    if how == "soft_time_limit":
+        # Celery's signal, raised inside the fetch (and wrapped, as httpx would).
+        issues.error = UpstreamError("GitHub sync failed")
+        issues.error.__context__ = SoftTimeLimitExceeded()
+    else:
+        issues.delay_s = 5  # the body's own asyncio deadline fires first
+        policy = replace(POLICY, time_limit_s=0.2)
+    job = await request(uow_factory, publisher, source)
+
+    attempt = await sources.run_sync(uow_factory, issues, job.id, policy=policy)
+
+    assert attempt is not None
+    assert attempt.outcome == "timeout"
+    after = await get_job(uow_factory, job.id)
+    assert (after.status, after.error_code) == (JobStatus.PENDING, "sync_timeout")

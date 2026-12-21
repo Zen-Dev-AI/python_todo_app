@@ -43,10 +43,12 @@ def create_celery(settings: Settings) -> Celery:
         # one busy worker while another sits idle.
         worker_prefetch_multiplier=1,
         # Redis redelivers an unacknowledged message after this long. It must
-        # be longer than every task's hard time_limit: then a redelivered
-        # message proves its previous holder is gone, which is what lets a
-        # redelivery take over a "running" job (services/jobs.py, claim).
-        broker_transport_options={"visibility_timeout": 3600},
+        # be longer than every task's hard time_limit (Settings enforces it):
+        # then a redelivered message proves its previous holder is gone, which
+        # is what lets a redelivery take over a "running" job (jobs.claim).
+        broker_transport_options={
+            "visibility_timeout": settings.broker_visibility_timeout_s
+        },
         broker_connection_retry_on_startup=True,
         # When the broker connection drops, let running tasks finish (Celery 6
         # will cancel them by default). Their ack is lost either way, but the

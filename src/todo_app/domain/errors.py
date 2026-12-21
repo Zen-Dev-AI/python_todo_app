@@ -12,9 +12,20 @@ from uuid import UUID
 
 
 class DomainError(Exception):
-    """Base class for errors the domain raises on purpose."""
+    """Base class for errors the domain raises on purpose.
+
+    ``retryable`` and ``retry_at`` tell a background job what to do when this
+    error ends an attempt (``services/jobs.py``, ``classify_failure``): most
+    domain errors are deterministic, so the default is not to retry.
+    """
 
     code: ClassVar[str] = "domain_error"
+    retryable: ClassVar[bool] = False
+
+    @property
+    def retry_at(self) -> datetime | None:
+        """The earliest time a retry makes sense; ``None`` means "use backoff"."""
+        return None
 
 
 # --- Not found ---------------------------------------------------------------
@@ -122,6 +133,16 @@ class DocumentParseError(DomainError):
     code: ClassVar[str] = "document_parse_failed"
 
 
+class StoredFileMissingError(DomainError):
+    """A document's stored bytes are gone. Retrying won't bring them back."""
+
+    code: ClassVar[str] = "document_file_missing"
+
+    def __init__(self, key: str) -> None:
+        super().__init__(f"stored file {key!r} not found")
+        self.key = key
+
+
 # --- Dependencies ----------------------------------------------------------------
 
 
@@ -129,20 +150,21 @@ class DependencyUnavailableError(DomainError):
     """A dependency (database, broker) is down or saturated. Safe to retry later."""
 
     code: ClassVar[str] = "dependency_unavailable"
+    retryable: ClassVar[bool] = True
 
 
 class UpstreamError(DomainError):
     """An external API (GitHub) failed. ``retryable`` says whether to try again."""
 
     code: ClassVar[str] = "upstream_error"
-    retryable: bool = True
+    retryable: ClassVar[bool] = True
 
 
 class UpstreamRejectedError(UpstreamError):
     """The external API refused the request (bad credentials, forbidden)."""
 
     code: ClassVar[str] = "upstream_rejected"
-    retryable = False
+    retryable: ClassVar[bool] = False
 
 
 class UpstreamNotFoundError(UpstreamRejectedError):
@@ -155,3 +177,7 @@ class RateLimitedError(UpstreamError):
     def __init__(self, message: str, *, reset_at: datetime) -> None:
         super().__init__(message)
         self.reset_at = reset_at
+
+    @property
+    def retry_at(self) -> datetime | None:
+        return self.reset_at

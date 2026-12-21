@@ -2,17 +2,11 @@
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Literal
 from uuid import UUID
 
 import structlog
 
-from todo_app.domain.errors import (
-    RateLimitedError,
-    SourceNotFoundError,
-    SyncAlreadyActiveError,
-    UpstreamError,
-)
+from todo_app.domain.errors import SourceNotFoundError, SyncAlreadyActiveError
 from todo_app.domain.models import (
     ImportJob,
     JobKind,
@@ -150,87 +144,56 @@ def issue_to_task(source: Source, issue: Issue, job_id: UUID) -> Task:
     )
 
 
-type SyncOutcome = Literal["succeeded", "failed", "rate_limited"]
-
-
 async def run_sync(
     uow_factory: UnitOfWorkFactory,
     issues: IssueSource,
     job_id: UUID,
     *,
-    lease: timedelta,
+    policy: jobs.AttemptPolicy,
     redelivered: bool = False,
     clock: Callable[[], datetime] = utcnow,
-) -> SyncOutcome | None:
+) -> jobs.AttemptResult | None:
     """Pull a repository's issues and upsert them as tasks.
 
-    Returns what happened to the attempt (for metrics), or ``None`` when the
-    job was not ours to run: already claimed, finished, or not due yet.
+    Failures are ``jobs.run_attempt``'s to classify: a deleted source is not
+    retryable, a rate limit retries after its reset, other upstream errors
+    retry with backoff.
     """
-    job = await jobs.claim(uow_factory, job_id, lease=lease, redelivered=redelivered)
-    if job is None:
-        return None
-    assert job.source_id is not None
-    async with uow_factory() as uow:
-        source = await uow.sources.get_any(job.source_id)
-    if source is None:
-        await jobs.fail(
-            uow_factory,
-            job,
-            error_code="source_deleted",
-            detail="source deleted",
-            retryable=False,
-        )
-        return "failed"
 
-    bound = log.bind(job_id=str(job.id), repo=source.full_name, attempt=job.attempts)
-    started = clock()
-    try:
+    async def body(job: ImportJob) -> jobs.Completion:
+        assert job.source_id is not None
+        async with uow_factory() as uow:
+            source = await uow.sources.get_any(job.source_id)
+        if source is None:
+            raise SourceNotFoundError(job.source_id)
+        started = clock()
         batch = await issues.fetch_issues(
             source.repo_owner,
             source.repo_name,
             since=source.sync_cursor,
             etag=source.etag,
         )
-    except RateLimitedError as exc:
-        await jobs.fail(
-            uow_factory,
-            job,
-            error_code=exc.code,
-            detail=str(exc),
-            retryable=True,
-            retry_at=exc.reset_at,
-        )
-        return "rate_limited"
-    except UpstreamError as exc:
-        await jobs.fail(
-            uow_factory,
-            job,
-            error_code=exc.code,
-            detail=str(exc),
-            retryable=exc.retryable,
-        )
-        return "failed"
+        tasks = [issue_to_task(source, issue, job.id) for issue in batch.issues]
+        cursor = max((i.updated_at for i in batch.issues), default=None)
+        if source.sync_cursor is not None and (
+            cursor is None or cursor < source.sync_cursor
+        ):
+            cursor = source.sync_cursor  # never moves backwards
 
-    tasks = [issue_to_task(source, issue, job.id) for issue in batch.issues]
-    cursor = max((i.updated_at for i in batch.issues), default=None)
-    if source.sync_cursor is not None and (
-        cursor is None or cursor < source.sync_cursor
-    ):
-        cursor = source.sync_cursor
+        async def complete(uow: UnitOfWork) -> dict[str, int]:
+            stats = await uow.tasks.upsert_external(tasks)
+            await uow.sources.record_sync(
+                source.id, etag=batch.etag, cursor=cursor, synced_at=started
+            )
+            return {
+                "issues": len(batch.issues),
+                "created": stats.created,
+                "updated": stats.updated,
+                "not_modified": int(batch.not_modified),
+            }
 
-    async with uow_factory() as uow:
-        stats = await uow.tasks.upsert_external(tasks)
-        await uow.sources.record_sync(
-            source.id, etag=batch.etag, cursor=cursor, synced_at=started
-        )
-        result = {
-            "issues": len(batch.issues),
-            "created": stats.created,
-            "updated": stats.updated,
-            "not_modified": int(batch.not_modified),
-        }
-        await uow.jobs.succeed(job.id, stats=result)
-        await uow.commit()
-    bound.info("source_synced", **result)
-    return "succeeded"
+        return complete
+
+    return await jobs.run_attempt(
+        uow_factory, job_id, body, policy=policy, redelivered=redelivered
+    )

@@ -127,31 +127,36 @@ class JobRepository(Protocol):
         """pending → queued, after a successful publish."""
         ...
 
-    async def claim(
-        self, job_id: UUID, *, lease_until: datetime, take_over: bool = False
-    ) -> ImportJob | None:
+    async def claim(self, job_id: UUID, *, lease_until: datetime) -> ImportJob | None:
         """pending/queued → running, counting an attempt. ``None`` if not claimable.
 
-        ``take_over`` also claims a job that is already running: for a message
-        the broker redelivered because the process holding it died.
+        A pending job that has run before is claimable only once its
+        ``available_at`` (the retry backoff) has passed.
         """
         ...
 
-    async def succeed(self, job_id: UUID, *, stats: dict[str, int]) -> None: ...
+    async def succeed(
+        self, job_id: UUID, *, attempt: int, stats: dict[str, int]
+    ) -> bool:
+        """running → succeeded, if ``attempt`` still owns the job."""
+        ...
 
-    async def retry_later(
+    async def fail_attempt(
         self,
         job_id: UUID,
         *,
-        available_at: datetime,
+        attempt: int | None,
         error_code: str,
         error_detail: str,
-    ) -> None:
-        """running → pending, to be re-published by the sweeper at ``available_at``."""
-        ...
+        retryable: bool,
+        available_at: datetime | None,
+    ) -> JobStatus | None:
+        """End a running attempt: → pending at ``available_at`` (``None``: now)
+        if ``retryable`` and attempts remain, else → dead.
 
-    async def kill(self, job_id: UUID, *, error_code: str, error_detail: str) -> None:
-        """→ dead. Gives up on the job."""
+        ``attempt`` fences the update to that attempt (``None``: any). Returns
+        the new status, or ``None`` if no running attempt matched.
+        """
         ...
 
     async def due_for_publish(
@@ -168,10 +173,6 @@ class JobRepository(Protocol):
 
     async def touch_queued(self, job_id: UUID) -> None:
         """Restart a queued job's clock after re-publishing it."""
-        ...
-
-    async def release_expired(self, job: ImportJob, *, now: datetime) -> None:
-        """A running job whose lease expired: back to pending, or dead if out of attempts."""
         ...
 
     async def count_by_status(self) -> dict[tuple[JobKind, JobStatus], int]: ...
@@ -251,7 +252,9 @@ class JobPublisher(Protocol):
 class FileStorage(Protocol):
     async def save(self, key: str, chunks: AsyncIterator[bytes]) -> None: ...
 
-    async def read(self, key: str) -> bytes: ...
+    async def read(self, key: str) -> bytes:
+        """The stored bytes. Raises ``StoredFileMissingError`` if there are none."""
+        ...
 
     async def move(self, src: str, dst: str) -> None: ...
 

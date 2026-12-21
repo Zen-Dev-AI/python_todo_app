@@ -5,11 +5,16 @@ inheritance, just the right methods. ty checks that when a fake is passed
 where a port is expected.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from todo_app.domain.errors import DependencyUnavailableError, UpstreamError
+from todo_app.domain.errors import (
+    DependencyUnavailableError,
+    StoredFileMissingError,
+    UpstreamError,
+)
 from todo_app.domain.models import ImportJob
 from todo_app.services.ports import Issue, IssueBatch
 
@@ -36,6 +41,8 @@ class MemoryStorage:
         self.files[key] = bytes(buffer)
 
     async def read(self, key: str) -> bytes:
+        if key not in self.files:
+            raise StoredFileMissingError(key)
         return self.files[key]
 
     async def move(self, src: str, dst: str) -> None:
@@ -50,6 +57,7 @@ class FakeIssueSource:
     issues: list[Issue] = field(default_factory=list)
     etag: str | None = '"v1"'
     error: UpstreamError | None = None
+    delay_s: float = 0
     calls: list[tuple[str, datetime | None, str | None]] = field(default_factory=list)
 
     async def fetch_issues(
@@ -61,6 +69,8 @@ class FakeIssueSource:
         etag: str | None,
     ) -> IssueBatch:
         self.calls.append((f"{repo_owner}/{repo_name}", since, etag))
+        if self.delay_s:
+            await asyncio.sleep(self.delay_s)
         if self.error is not None:
             raise self.error
         if etag is not None and etag == self.etag:
