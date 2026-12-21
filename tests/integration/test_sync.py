@@ -260,3 +260,26 @@ async def test_a_sync_timeout_is_recorded_as_timeout(
     assert attempt.outcome == "timeout"
     after = await get_job(uow_factory, job.id)
     assert (after.status, after.error_code) == (JobStatus.PENDING, "sync_timeout")
+
+
+async def test_a_batch_with_a_duplicate_issue_upserts_cleanly(
+    uow_factory: SqlUnitOfWorkFactory, publisher: FakePublisher, issues: FakeIssueSource
+) -> None:
+    """The same issue twice in one batch (edited mid-sync): one task, the newest."""
+    source = await add_source(uow_factory)
+    issues.issues = [issue(1), issue(2), replace(issue(1, minutes=9), title="Renamed")]
+    job = await request(uow_factory, publisher, source)
+
+    attempt = await sources.run_sync(uow_factory, issues, job.id, policy=POLICY)
+
+    assert attempt is not None
+    assert attempt.outcome == "succeeded"
+    assert (await get_job(uow_factory, job.id)).stats["created"] == 2
+    async with uow_factory() as uow:
+        tasks = await uow.tasks.page(
+            "alice", TaskFilter(source=TaskSource.GITHUB), limit=10, after=None
+        )
+        stored = await uow.sources.get_any(source.id)
+    assert sorted(t.title for t in tasks) == ["api#1: Renamed", "api#2: Bug 2"]
+    assert stored is not None
+    assert stored.sync_cursor == T0 + timedelta(minutes=9)

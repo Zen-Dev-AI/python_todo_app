@@ -2,18 +2,29 @@
 
 How a fetch works:
 
-1. Request page 1 with ``If-None-Match: <etag>``. ``304 Not Modified`` means
-   nothing changed, and costs nothing against the rate limit.
-2. Otherwise read the ``Link`` header for the last page number, then fetch
-   pages 2..N *concurrently*: an ``asyncio.TaskGroup`` bounded by a
-   ``Semaphore``, all under one ``asyncio.timeout``.
-3. Each request retries transient failures (connection errors, 5xx) with
+1. Request the first page with ``If-None-Match: <etag>``. ``304 Not Modified``
+   means nothing changed, and costs nothing against the rate limit.
+2. Otherwise keep reading, *one request at a time, by keyset*: each request
+   asks for ``since=<updated_at of the last issue read>`` rather than the next
+   page number. Issues are sorted by ``updated_at``, so an issue edited during
+   the sync moves to the end of the list. With page numbers, everything after
+   it shifts back one place and the issue at a page boundary is never read
+   (found in review); by keyset, the edited issue just appears again later.
+   ``since`` is inclusive, so the overlap is deduplicated by issue ID. Only
+   when a whole page shares one timestamp does it fall back to ``page=N+1``.
+3. At most ``MAX_REQUESTS`` pages (5,000 issues) per sync. The rest arrive in
+   the next sync: the cursor is the last ``updated_at`` read, so nothing is
+   skipped, it is only later.
+4. Each request retries transient failures (connection errors, 5xx) with
    tenacity; a rate limit becomes ``RateLimitedError`` with the reset time, so
-   the job is retried *after* the reset instead of hammering GitHub.
+   the job is retried *after* the reset instead of hammering GitHub. The whole
+   fetch runs under one ``asyncio.timeout``.
+
+Why sequential: keyset needs the previous page's last timestamp, and GitHub
+asks clients not to send concurrent requests (secondary rate limits).
 """
 
 import asyncio
-import re
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -38,8 +49,7 @@ from todo_app.services.ports import Issue, IssueBatch
 log = structlog.stdlib.get_logger(__name__)
 
 PER_PAGE = 100
-MAX_PAGES = 50  # 5,000 issues per sync; the rest arrive next time via `since`
-_LAST_PAGE = re.compile(r'<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"')
+MAX_REQUESTS = 50  # 5,000 issues per sync; the rest arrive next time via `since`
 
 
 class _TransientError(Exception):
@@ -58,6 +68,15 @@ def _parse_issue(raw: dict[str, Any]) -> Issue | None:
         html_url=raw["html_url"],
         updated_at=datetime.fromisoformat(raw["updated_at"]),
     )
+
+
+def _page(
+    params: dict[str, str | int], since: datetime | None, page: int
+) -> dict[str, str | int]:
+    query = {**params, "page": page}
+    if since is not None:
+        query["since"] = since.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return query
 
 
 def _rate_limit_reset(response: httpx.Response) -> datetime | None:
@@ -79,12 +98,10 @@ class GitHubIssueSource:
         self,
         client: httpx.AsyncClient,
         *,
-        page_concurrency: int = 4,
         sync_timeout_s: float = 90.0,
         attempts: int = 3,
     ) -> None:
         self._client = client
-        self._semaphore = asyncio.Semaphore(page_concurrency)
         self._sync_timeout_s = sync_timeout_s
         self._attempts = attempts
 
@@ -123,58 +140,53 @@ class GitHubIssueSource:
             "sort": "updated",
             "direction": "asc",
         }
-        if since is not None:
-            params["since"] = since.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
         try:
             async with asyncio.timeout(self._sync_timeout_s):
-                first = await self._get(path, {**params, "page": 1}, etag=etag)
-                if first.status_code == 304:
-                    return IssueBatch(issues=[], etag=etag, not_modified=True)
-                pages = [first.json()]
-                last = self._last_page(first)
-                if last > 1:
-                    pages.extend(
-                        await self._fetch_pages(path, params, range(2, last + 1))
-                    )
+                return await self._fetch_all(path, params, since=since, etag=etag)
         except TimeoutError as exc:
             raise UpstreamError(
                 f"GitHub sync of {repo_owner}/{repo_name} timed out"
             ) from exc
 
-        issues = [
-            issue for page in pages for raw in page if (issue := _parse_issue(raw))
-        ]
-        return IssueBatch(issues=issues, etag=first.headers.get("etag"))
+    async def _fetch_all(
+        self,
+        path: str,
+        params: dict[str, str | int],
+        *,
+        since: datetime | None,
+        etag: str | None,
+    ) -> IssueBatch:
+        first = await self._get(path, _page(params, since, 1), etag=etag)
+        if first.status_code == 304:
+            return IssueBatch(issues=[], etag=etag, not_modified=True)
 
-    @staticmethod
-    def _last_page(response: httpx.Response) -> int:
-        match = _LAST_PAGE.search(response.headers.get("link", ""))
-        return min(int(match.group(1)), MAX_PAGES) if match else 1
+        issues: dict[int, Issue] = {}
+        response, cursor, page = first, since, 1
+        for request in range(1, MAX_REQUESTS + 1):
+            raw: list[dict[str, Any]] = response.json()
+            for item in raw:
+                # Keep the newest copy of an issue seen twice in one run.
+                if (issue := _parse_issue(item)) and (
+                    issue.id not in issues
+                    or issue.updated_at >= issues[issue.id].updated_at
+                ):
+                    issues[issue.id] = issue
+            if not raw or 'rel="next"' not in response.headers.get("link", ""):
+                break
+            if request == MAX_REQUESTS:
+                log.warning("github_sync_truncated", path=path, issues=len(issues))
+                break
+            # Pull requests count: they're in the same sorted list.
+            last = datetime.fromisoformat(raw[-1]["updated_at"])
+            if cursor is None or last > cursor:
+                cursor, page = last, 1
+            else:  # a full page with one timestamp: step through it by number
+                page += 1
+            response = await self._get(path, _page(params, cursor, page))
 
-    async def _fetch_pages(
-        self, path: str, params: dict[str, str | int], pages: range
-    ) -> list[list[dict[str, Any]]]:
-        results: dict[int, list[dict[str, Any]]] = {}
-
-        async def fetch(page: int) -> None:
-            async with self._semaphore:  # at most N requests in flight
-                response = await self._get(path, {**params, "page": page})
-                results[page] = response.json()
-
-        try:
-            # If any page fails, TaskGroup cancels the others and raises an
-            # ExceptionGroup with every failure.
-            async with asyncio.TaskGroup() as tg:
-                for page in pages:
-                    tg.create_task(fetch(page))
-        except* RateLimitedError as group:
-            # `except*` handles the matching part of an ExceptionGroup. One
-            # rate-limit error is enough to report; re-raise it unwrapped.
-            raise group.exceptions[0] from None
-        except* UpstreamError as group:
-            raise group.exceptions[0] from None
-        return [results[page] for page in sorted(results)]
+        ordered = sorted(issues.values(), key=lambda i: (i.updated_at, i.id))
+        return IssueBatch(issues=ordered, etag=first.headers.get("etag"))
 
     async def _get(
         self, path: str, params: dict[str, str | int], *, etag: str | None = None

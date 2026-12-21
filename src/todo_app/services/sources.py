@@ -1,6 +1,6 @@
 """GitHub sources: register repositories, schedule syncs, run a sync."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -132,6 +132,20 @@ async def enqueue_due_syncs(
     return len(created)
 
 
+def latest_by_id(issues: Iterable[Issue]) -> list[Issue]:
+    """One issue per ID, the most recently updated.
+
+    A source may return an issue twice in one batch (it was edited during the
+    sync). Postgres refuses an upsert that touches the same row twice
+    ("ON CONFLICT DO UPDATE command cannot affect row a second time").
+    """
+    newest: dict[int, Issue] = {}
+    for issue in issues:
+        if issue.id not in newest or issue.updated_at >= newest[issue.id].updated_at:
+            newest[issue.id] = issue
+    return list(newest.values())
+
+
 def issue_to_task(source: Source, issue: Issue, job_id: UUID) -> Task:
     return Task(
         owner_id=source.owner_id,
@@ -173,8 +187,9 @@ async def run_sync(
             since=source.sync_cursor,
             etag=source.etag,
         )
-        tasks = [issue_to_task(source, issue, job.id) for issue in batch.issues]
-        cursor = max((i.updated_at for i in batch.issues), default=None)
+        latest = latest_by_id(batch.issues)
+        tasks = [issue_to_task(source, issue, job.id) for issue in latest]
+        cursor = max((i.updated_at for i in latest), default=None)
         if source.sync_cursor is not None and (
             cursor is None or cursor < source.sync_cursor
         ):
@@ -186,7 +201,7 @@ async def run_sync(
                 source.id, etag=batch.etag, cursor=cursor, synced_at=started
             )
             return {
-                "issues": len(batch.issues),
+                "issues": len(latest),
                 "created": stats.created,
                 "updated": stats.updated,
                 "not_modified": int(batch.not_modified),

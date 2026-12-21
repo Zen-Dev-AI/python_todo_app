@@ -68,7 +68,6 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = None
     github_timeout_s: float = Field(default=10.0, gt=0)
     github_sync_timeout_s: float = Field(default=90.0, gt=0)
-    github_page_concurrency: int = Field(default=4, ge=1)
     sync_interval_minutes: int = Field(default=15, ge=1)
 
     # OpenTelemetry.

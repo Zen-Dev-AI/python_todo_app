@@ -142,7 +142,6 @@ class Resources:
             ),
             issues=GitHubIssueSource(
                 http,
-                page_concurrency=settings.github_page_concurrency,
                 sync_timeout_s=settings.github_sync_timeout_s,
             ),
             extractor=RuleBasedExtractor(),
