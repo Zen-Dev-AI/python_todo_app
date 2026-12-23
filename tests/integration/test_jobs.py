@@ -504,21 +504,37 @@ async def test_concurrent_reuploads_of_a_dead_document_start_one_parse(
 
 
 async def test_long_queue_is_not_flooded_with_duplicates(
-    uow_factory: SqlUnitOfWorkFactory, storage: MemoryStorage, publisher: FakePublisher
+    uow_factory: SqlUnitOfWorkFactory,
+    engine: AsyncEngine,
+    storage: MemoryStorage,
+    publisher: FakePublisher,
 ) -> None:
-    """An honest backlog: five jobs queued for 11 minutes, every message still
-    in the broker. Nothing is lost, so nothing is re-published."""
+    """An honest backlog: five jobs queued for 11 to 15 minutes, every message
+    still in the broker. Nothing is lost, so nothing is re-published."""
     for n in range(5):
         await submit(uow_factory, storage, publisher, data=NOTES + str(n).encode())
     assert len(publisher.published) == 5
-    later = datetime.now(UTC) + timedelta(minutes=11)
+    # Set the ages here, a minute apart. Postgres's now() is a wall clock: in a
+    # Docker VM it can step back between two submits, and the sweeper, which
+    # takes the oldest first, would then see the jobs in another order.
+    async with engine.begin() as conn:
+        for age, queued in zip(range(15, 10, -1), publisher.published, strict=True):
+            await conn.execute(
+                text(
+                    "UPDATE import_jobs SET updated_at ="
+                    " now() - make_interval(mins => :age) WHERE id = :id"
+                ),
+                {"age": age, "id": queued.id},
+            )
 
-    assert (await jobs.sweep(uow_factory, publisher, now=later)).requeued == 0
+    assert (await jobs.sweep(uow_factory, publisher)).requeued == 0
     assert len(publisher.published) == 5  # no duplicates
 
-    # Redis loses two messages: exactly two jobs are re-published.
+    # Redis loses the two oldest messages: exactly those jobs are re-published.
+    lost = [j.id for j in publisher.published[:2]]
     del publisher.published[:2]
-    assert (await jobs.sweep(uow_factory, publisher, now=later)).requeued == 2
+    assert (await jobs.sweep(uow_factory, publisher)).requeued == 2
+    assert [j.id for j in publisher.published[-2:]] == lost
     assert len(publisher.published) == 5
     assert len({j.id for j in publisher.published}) == 5
 
