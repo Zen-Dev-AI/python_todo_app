@@ -1,0 +1,51 @@
+# The app on S3 instead of a shared volume:
+#
+#   docker compose -f compose.yaml -f compose.s3.yaml up -d --build
+#
+# "s3" is VersityGW, an S3-compatible server that keeps objects as plain files.
+# The API and the workers no longer share a disk, only the bucket, which is what
+# lets them run on different machines.
+#
+# The AWS_* variables are the AWS SDK's own, not settings of this app. On EKS
+# they aren't set: the SDK finds the pod's IAM role by itself.
+
+x-on-s3: &on-s3
+  TODO_STORAGE_BACKEND: s3
+  TODO_S3_BUCKET: uploads
+  TODO_S3_ENDPOINT_URL: http://s3:7070
+  AWS_ACCESS_KEY_ID: todo-local
+  AWS_SECRET_ACCESS_KEY: todo-local-secret
+  AWS_DEFAULT_REGION: us-east-1
+
+x-app: &app
+  environment: *on-s3
+  volumes: !reset []
+  depends_on:
+    s3: { condition: service_healthy }
+
+services:
+  s3:
+    image: versity/versitygw:v1.12.0
+    # A bucket is a directory under the root.
+    entrypoint: ["sh", "-c", "mkdir -p /data/uploads && exec versitygw posix /data"]
+    environment:
+      ROOT_ACCESS_KEY: todo-local
+      ROOT_SECRET_KEY: todo-local-secret
+      VGW_HEALTH: /healthz
+    volumes: [s3:/data]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7070/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 256m }
+
+  api: *app
+  worker-parse: *app
+  worker-sync: *app
+
+volumes:
+  s3:
+  uploads: !reset null

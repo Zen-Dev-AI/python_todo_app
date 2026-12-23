@@ -43,8 +43,14 @@ class Settings(BaseSettings):
     # Must exceed every task's hard time limit (checked below).
     broker_visibility_timeout_s: int = Field(default=3600, gt=0)
 
-    # Uploads.
+    # Uploads. "local" is a directory every process must share, so one machine;
+    # "s3" is a bucket. S3 credentials and region aren't settings: the AWS SDK
+    # finds them itself (environment, profile, IAM role).
+    storage_backend: Literal["local", "s3"] = "local"
     storage_dir: Path = Path("data/uploads")
+    s3_bucket: str | None = None
+    # Only for S3-compatible servers, such as the one in compose.s3.yaml.
+    s3_endpoint_url: str | None = None
     max_upload_bytes: int = Field(default=20 * 1024 * 1024, gt=0)
 
     # PDFs only (a DOCX has no fixed pages). Checked by the parse worker before
@@ -80,6 +86,13 @@ class Settings(BaseSettings):
     # Share of traces kept, decided at the root span and followed by every
     # service in the trace. Spans cost API CPU (see docs/load-test.md).
     otel_trace_sample_ratio: float = Field(default=1.0, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _check_storage(self) -> Self:
+        if self.storage_backend == "s3" and not self.s3_bucket:
+            msg = "TODO_STORAGE_BACKEND=s3 needs TODO_S3_BUCKET"
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def _check_time_limits(self) -> Self:

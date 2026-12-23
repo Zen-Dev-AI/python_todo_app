@@ -53,6 +53,8 @@ class MemoryStorage:
         return self.files[key]
 
     async def move(self, src: str, dst: str) -> None:
+        if src not in self.files:
+            raise StoredFileMissingError(src)
         self.files[dst] = self.files.pop(src)
 
     async def delete(self, key: str) -> None:

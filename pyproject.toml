@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "action-items",
+    "aiobotocore>=3.10",
     "alembic>=1.20",
     "anyio>=4.16",
     "celery[redis]>=5.7",
@@ -53,6 +54,7 @@ dev = [
     "testcontainers[postgres,redis]>=4.15",
     "time-machine>=3.6",
     "ty>=1.4",
+    "types-aiobotocore-s3>=3.10",
 ]
 
 [build-system]

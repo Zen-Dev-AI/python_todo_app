@@ -4,6 +4,10 @@
   is down, restarting the API won't fix it, so liveness must not fail.
 - ``/readyz`` (readiness): Postgres and Redis answer. A load balancer stops
   routing to an instance that isn't ready.
+
+File storage (S3) is left out of readiness on purpose. Every instance uses the
+same bucket, so an S3 outage would take them all out at once, and with them the
+task API, which doesn't need S3. Uploads answer 503 by themselves instead.
 """
 
 import asyncio

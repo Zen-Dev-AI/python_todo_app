@@ -162,16 +162,15 @@ handle. From
 
 ```python
     try:
-        await storage.save(tmp_key, counted())
-        content_type = sniff(filename, bytes(head))
-    except BaseException:
-        # BaseException, not Exception: also clean up on cancellation.
-        await storage.delete(tmp_key)
+        await storage.move(tmp_key, document.storage_key)
+    except BaseException:  # not Exception: also clean up on cancellation
+        # Both: a move may have copied the file before it failed.
+        await _discard(storage, tmp_key, document.storage_key)
         raise
 ```
 
-If the client disconnects mid-upload, the request task is *cancelled*. With
-`except Exception` the temp file would leak. A `finally` would also run on
+If the request task is *cancelled* during the move, `except Exception` would
+leak the files. A `finally` would also run on
 cancellation, but it can't tell success from failure, and here cleanup happens
 only on failure.
 

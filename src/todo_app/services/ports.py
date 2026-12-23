@@ -267,17 +267,29 @@ class JobPublisher(Protocol):
 
 
 class FileStorage(Protocol):
-    async def save(self, key: str, chunks: AsyncIterator[bytes]) -> None: ...
+    """Where uploads live. Unless a method says otherwise, it raises
+    ``DependencyUnavailableError`` if the storage is down (retryable) and
+    ``UpstreamRejectedError`` if it refuses access (not retryable)."""
+
+    async def save(self, key: str, chunks: AsyncIterator[bytes]) -> None:
+        """Stream ``chunks`` to ``key``. If that fails, nothing is left there."""
+        ...
 
     async def read(self, key: str) -> bytes:
         """The stored bytes. Raises ``StoredFileMissingError`` if there are none."""
         ...
 
     async def move(self, src: str, dst: str) -> None:
-        """Move ``src`` to ``dst``, replacing ``dst`` if it exists."""
+        """Move ``src`` to ``dst``, replacing ``dst`` if it exists.
+
+        Raises ``StoredFileMissingError``, leaving ``dst`` alone, if there is no
+        ``src``. Not always atomic: a crash can leave both.
+        """
         ...
 
-    async def delete(self, key: str) -> None: ...
+    async def delete(self, key: str) -> None:
+        """Delete ``key``. Fine if it doesn't exist."""
+        ...
 
 
 class DocumentParser(Protocol):

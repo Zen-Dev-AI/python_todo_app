@@ -20,7 +20,7 @@ uses, with snippets and interview questions, are taught in
 flowchart LR
     client([Client / k6]) -->|HTTP| api[api<br/>FastAPI + Uvicorn]
     api -->|SQL| pg[(Postgres)]
-    api -->|write file| store[(File storage)]
+    api -->|write file| store[(File storage<br/>volume or S3)]
     api -->|publish| redis[(Redis broker)]
     beat[beat<br/>Celery beat] -->|publish| redis
     redis -->|queue: parse| wp[worker-parse<br/>Celery + Docling]
@@ -53,6 +53,13 @@ Needs Docker and [uv](https://docs.astral.sh/uv/).
 ```sh
 docker compose up -d --build       # API :8000, Grafana :3000, fake GitHub :9000
 curl localhost:8000/readyz
+```
+
+Uploads go to a volume the API and worker share. To run on S3 instead (a local
+S3-compatible server, no shared volume), add the overlay:
+
+```sh
+docker compose -f compose.yaml -f compose.s3.yaml up -d --build
 ```
 
 The first build takes a while: the worker image is 3.9 GB (CPU-only torch and
@@ -128,8 +135,8 @@ What breaks first at ten times the design load, from the load test numbers
 ([docs/scaling-and-cost.md](docs/scaling-and-cost.md)):
 
 1. **Parsing**, which is already at capacity at 1x. 10x needs about 22 processes
-   on 44 CPUs, so: more workers scaled on queue depth, and S3 in place of the
-   shared volume so they can run on several hosts.
+   on 44 CPUs, so: more workers scaled on queue depth, on several hosts, with
+   uploads on S3 (`TODO_STORAGE_BACKEND=s3`) in place of the shared volume.
 2. **Database connections**, because of those workers: 92 of 97. Add PgBouncer.
 3. **GitHub's rate limit**, only when backfilling many big repositories at once.
 

@@ -255,13 +255,10 @@ instances are never garbage-collected.
 ## Safe paths
 
 ```python
-    def _path(self, key: str) -> Path:
-        # Keys come from our own code, but refuse anything that could escape
-        # the root ("../../etc/passwd") anyway.
-        relative = PurePosixPath(key)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise ValueError(f"invalid storage key {key!r}")
-        return self._root / relative
+    relative = PurePosixPath(key)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"invalid storage key {key!r}")
+    return relative
 ```
 
 `PurePath` objects do path arithmetic without touching the disk. Checking

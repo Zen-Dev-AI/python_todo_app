@@ -19,11 +19,13 @@ from datetime import UTC, datetime, time, timedelta
 from pathlib import PurePath
 from uuid import UUID
 
+import anyio
 import structlog
 
 from todo_app.domain.errors import (
     DocumentNotFoundError,
     DocumentTooLargeError,
+    DomainError,
     ParseAlreadyActiveError,
     UnsupportedDocumentError,
 )
@@ -57,6 +59,7 @@ _BY_EXTENSION = {
     ".markdown": DocumentType.MARKDOWN,
 }
 HEAD_BYTES = 512
+DISCARD_TIMEOUT_S = 5
 
 
 def sniff(filename: str, head: bytes) -> DocumentType:
@@ -130,12 +133,11 @@ async def submit_document(
                 head.extend(chunk[: HEAD_BYTES - len(head)])
             yield chunk
 
+    await storage.save(tmp_key, counted())  # leaves nothing behind if it fails
     try:
-        await storage.save(tmp_key, counted())
         content_type = sniff(filename, bytes(head))
-    except BaseException:
-        # BaseException, not Exception: also clean up on cancellation.
-        await storage.delete(tmp_key)
+    except UnsupportedDocumentError:
+        await _discard(storage, tmp_key)
         raise
 
     sha256 = hasher.hexdigest()
@@ -158,7 +160,12 @@ async def submit_document(
         available_at=utcnow() + limits.publish_grace,
     )
 
-    await storage.move(tmp_key, document.storage_key)
+    try:
+        await storage.move(tmp_key, document.storage_key)
+    except BaseException:  # not Exception: also clean up on cancellation
+        # Both: a move may have copied the file before it failed.
+        await _discard(storage, tmp_key, document.storage_key)
+        raise
     async with uow_factory() as uow:
         created = await uow.documents.add(document)
         if created:
@@ -192,6 +199,22 @@ async def submit_document(
     return Submission(document, job, created=True)
 
 
+async def _discard(storage: FileStorage, *keys: str) -> None:
+    """Delete files after a failure, without hiding that failure behind a new one.
+
+    Shielded, so a cancelled request cleans up too, and brief, because in an
+    outage this fails as well and the client is waiting.
+    """
+    with anyio.move_on_after(DISCARD_TIMEOUT_S, shield=True) as scope:
+        for key in keys:
+            try:
+                await storage.delete(key)
+            except DomainError as exc:
+                log.warning("upload_cleanup_failed", key=key, error=str(exc))
+    if scope.cancelled_caught:
+        log.warning("upload_cleanup_timed_out", keys=keys)
+
+
 async def _reparse(
     uow: UnitOfWork,
     storage: FileStorage,
@@ -210,8 +233,13 @@ async def _reparse(
     existing document's only if a new job was created.
     """
     reparse = replace(job, document_id=existing.id)
-    # Restore the file before the job can be claimed.
-    await storage.move(upload_key, existing.storage_key)
+    # Restore the file before the job can be claimed. The transaction is open
+    # meanwhile; the storage's own deadline bounds that.
+    try:
+        await storage.move(upload_key, existing.storage_key)
+    except BaseException:
+        await _discard(storage, upload_key)  # never the existing document's file
+        raise
     try:
         await uow.jobs.add(reparse)
     except ParseAlreadyActiveError:

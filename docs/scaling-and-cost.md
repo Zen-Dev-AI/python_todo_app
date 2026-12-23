@@ -12,10 +12,12 @@ peak hour) and 500 repositories. In the order things break:
 
 ### 0. One host
 
-Before any number: the API and the parse worker share uploads through a Docker
-volume (`LocalFileStorage`). That works on one machine only, and the parsing
-below needs several. **Change:** an S3 adapter behind the existing `FileStorage`
-port. It isn't written yet.
+Before any number: by default the API and the parse worker share uploads through
+a Docker volume. That works on one machine only, and the parsing below needs
+several. **Change:** `TODO_STORAGE_BACKEND=s3`, which needs only a bucket
+([design.md, section 6](design.md#document-import-flow)). `compose.s3.yaml` runs
+the app that way. It has been tested against a local S3-compatible server, not
+against AWS.
 
 ### 1. Parsing: already at its limit at 1x
 
@@ -78,8 +80,9 @@ A rough estimate at **1x** load. Nothing is deployed: AWS is out of scope for no
 **Assumptions:** `us-east-1`, on-demand prices, no free tier or savings plan, 730
 hours a month, everything always on, one availability zone for the database.
 Tasks run in public subnets with public IPs and closed security groups, which
-avoids a NAT gateway. Documents go to S3 (needs the adapter from step 0) and are
-deleted after 30 days; v1 doesn't delete them yet.
+avoids a NAT gateway. Documents go to S3 and are deleted after 30 days; v1
+doesn't delete them yet. S3's requests add about $0.30:
+a put, a copy, a get and a delete per document.
 
 | Item | Size | Price | $/month |
 | --- | --- | --- | ---: |

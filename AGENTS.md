@@ -11,18 +11,19 @@ uv run scripts/check.py                  # everything: format, lint, types, test
 uv run scripts/check.py --fast           # without integration tests (no Docker needed)
 uv run pytest -m "not integration"       # unit tests only
 docker compose up -d --build             # the whole system; API on :8000, Grafana on :3000
+docker compose -f compose.yaml -f compose.s3.yaml up -d --build   # the same, uploads on S3
 docker compose run --rm migrate          # apply migrations
 uv run alembic revision --autogenerate -m "..."   # new migration (Compose Postgres running)
 ```
 
 Before finishing a change, `uv run scripts/check.py` must pass. Integration
-tests start their own Postgres and Redis with testcontainers (Docker needed).
+tests start their own Postgres, Redis and S3 server with testcontainers (Docker needed).
 
 ## Layout
 
 - `src/todo_app/domain`: entities and errors. No framework imports.
 - `src/todo_app/services`: use cases. Depend only on `services/ports.py`.
-- `src/todo_app/adapters`: Postgres, Redis/Celery, files, Docling, GitHub.
+- `src/todo_app/adapters`: Postgres, Redis/Celery, files (local or S3), Docling, GitHub.
 - `src/todo_app/entrypoints`: FastAPI app, Celery worker, Typer CLI. Thin.
 - `packages/action_items`: the extraction library (its own package).
 - `migrations/`: Alembic. `tools/fake_github`: GitHub stand-in.

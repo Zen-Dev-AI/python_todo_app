@@ -24,7 +24,7 @@ from todo_app.adapters.db.session import (
     create_session_factory,
 )
 from todo_app.adapters.queue import CeleryJobPublisher, create_celery
-from todo_app.adapters.storage.local import LocalFileStorage
+from todo_app.adapters.storage.factory import build_storage
 from todo_app.config import Settings, get_settings
 from todo_app.entrypoints.api.deps import Container
 from todo_app.entrypoints.api.errors import install_error_handlers
@@ -59,6 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.redis_url, socket_timeout=2, socket_connect_timeout=2
         )
         celery = create_celery(settings)
+        storage = build_storage(settings)
         app.state.container = Container(
             settings=settings,
             engine=engine,
@@ -66,13 +67,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             publisher=CeleryJobPublisher(
                 celery, timeout_s=settings.broker_publish_timeout_s
             ),
-            storage=LocalFileStorage(settings.storage_dir),
+            storage=storage,
             redis=redis,
         )
         log.info("api_started", env=settings.env)
         try:
             yield
         finally:
+            await storage.aclose()
             await redis.aclose()
             await engine.dispose()
             celery.close()

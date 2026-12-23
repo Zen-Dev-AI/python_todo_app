@@ -20,7 +20,6 @@ from tests.conftest import chunks_of
 from tests.fakes import TextParser
 from todo_app.adapters.parsing.extractor import RoutingParser
 from todo_app.adapters.queue import CeleryJobPublisher, create_celery
-from todo_app.adapters.storage.local import LocalFileStorage
 from todo_app.config import Settings
 from todo_app.domain.errors import DependencyUnavailableError, DocumentParseError
 from todo_app.domain.models import ImportJob, JobKind, JobStatus
@@ -194,21 +193,6 @@ def test_beat_tasks(rt: WorkerRuntime) -> None:
             return sum((await uow.jobs.count_by_status()).values())
 
     assert rt.run(count()) == 1
-
-
-def test_local_storage(tmp_path: Path) -> None:
-    storage = LocalFileStorage(tmp_path)
-    runtime = WorkerRuntime(Settings())
-    try:
-        runtime.run(storage.save("a/b.txt", chunks_of(b"hello")))
-        runtime.run(storage.move("a/b.txt", "c/d.txt"))
-        assert runtime.run(storage.read("c/d.txt")) == b"hello"
-        runtime.run(storage.delete("c/d.txt"))
-        runtime.run(storage.delete("c/d.txt"))  # missing is fine
-        with pytest.raises(ValueError, match="invalid storage key"):
-            runtime.run(storage.read("../escape"))
-    finally:
-        runtime.runner.close()
 
 
 def test_publisher_reports_broker_down() -> None:

@@ -44,7 +44,7 @@ documents that need cloud OCR, LLM extraction, AWS.
 flowchart LR
     client([Client / k6]) -->|HTTP| api[api<br/>FastAPI + Uvicorn]
     api -->|SQL| pg[(Postgres)]
-    api -->|write file| store[(File storage<br/>local volume)]
+    api -->|write file| store[(File storage<br/>local volume or S3)]
     api -->|publish| redis[(Redis broker)]
     beat[scheduler<br/>Celery beat] -->|publish| redis
     redis -->|queue: parse| wp[worker-parse<br/>Celery + Docling]
@@ -251,7 +251,7 @@ Errors use RFC 9457 `application/problem+json` with a stable `type` per domain e
 | `GET` / `DELETE` | `/sources`, `/sources/{id}` | |
 | `POST` | `/sources/{id}/sync` | `202` with the job; `409` if one is already running |
 | `GET` | `/healthz` | liveness: the process is up (no dependency checks) |
-| `GET` | `/readyz` | readiness: Postgres and Redis reachable |
+| `GET` | `/readyz` | readiness: Postgres and Redis reachable (not file storage, on purpose: section 6) |
 
 **Cursor pagination, not offset:** `OFFSET 10000` makes Postgres read and throw away 10,000
 rows, and rows shift between pages when tasks are inserted. A cursor (the last row's
@@ -400,6 +400,38 @@ is spooled by Starlette and then copied to storage. Streaming straight to storag
 that copy (and disk space on the API host) for big uploads, at the price of owning the
 multipart parsing; worth it if uploads grow well past 20 MB.
 
+**File storage.** Uploads live behind the `FileStorage` port (save, read, move, delete), with
+two adapters that pass the same contract tests. `TODO_STORAGE_BACKEND=local` (the default)
+is a directory that the API and the parse worker share, so it works on one machine only.
+`s3` is a bucket (`TODO_S3_BUCKET`; the app refuses to start without it), or an S3-compatible
+server (`TODO_S3_ENDPOINT_URL`). Credentials and region are not settings: the AWS SDK finds
+them itself, which on EKS is the pod's IAM role. `compose.s3.yaml` runs the whole app this
+way, with no shared volume.
+
+- **Saving** streams in 5 MB parts (a multipart upload); a smaller file is one request. A
+  failed or cancelled save aborts the upload and deletes the object. The requests that start
+  and finish an upload are waited for even when the save is cancelled: cut off halfway, S3
+  could hold an upload whose ID we never learned, or make the object after the clean-up.
+- **Moving** is a copy, then a delete, because S3 has no rename. A crash in between leaves
+  both files, and moving again finishes it. Moving again after it finished raises
+  `StoredFileMissingError` and leaves the target alone. If only the delete fails, the move
+  counts as done and `s3_move_left_source` is logged. No caller repeats a move: each upload
+  has new keys, and a failed one is answered with an error after its files are removed.
+- **Errors.** Outages, timeouts and throttling are retryable (`dependency_unavailable`): an
+  upload answers `503`, a parse job backs off. Denied access, missing credentials and a
+  missing bucket are not (`upstream_rejected`): `502`, and the job is `dead`. A missing
+  object is `document_file_missing`, as on disk. The SDK makes 3 attempts; connecting may
+  take 3 s, reading 10 s, and one operation 30 s with its retries. Clean-up gets 5 s.
+- **Not in `/readyz`.** Every API instance uses the same bucket, so an S3 outage would take
+  them all out of the load balancer, and the task API, which doesn't need S3, with them.
+- **The bucket needs**, for the app's role: `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`
+  and `s3:AbortMultipartUpload` on its objects, and `s3:ListBucket` on the bucket (without
+  that one, S3 reports a missing object as `403`, not `404`). And two lifecycle rules, for
+  what a killed process can't clean up: abort incomplete multipart uploads after a day, and
+  expire `tmp/` after a day (a file is there only during its own upload request).
+- **Still possible:** a process killed between the move and the commit leaves a file under
+  `documents/` that no row points to, on either backend. It is never read, only stored.
+
 **Page limit.** A PDF over 50 pages (`TODO_MAX_DOCUMENT_PAGES`) ends its job `dead` on the
 first attempt with `document_too_many_pages`. The parse worker checks it, not the API: the
 API has no PDF library, and the `202` is already the contract for "accepted, watch the job".
@@ -505,6 +537,7 @@ during the next task.
 | DB connection exhaustion | Requests wait on the pool, then time out | Bounded pool sizes, `pool_timeout` → `503` with `Retry-After` instead of hanging; connection budget in section 3, set in `compose.yaml` ([postmortem](postmortems/2026-12-db-connection-budget.md)) | ✔ |
 | Postgres down | Everything that writes fails | `/readyz` fails; API returns `503` (`pool_timeout`, then `DependencyUnavailableError`). In a worker, an attempt that fails on the database is recorded as a retryable failure if Postgres still answers the `fail` write. If it doesn't, the task raises and Celery acks the message anyway: the job stays `queued` (claim failed) or `running` (it ran), and recovery waits for the sweeper once Postgres is back: the stale-`queued` pass after 10 minutes, or the lease (parse 7 min, sync 3.5 min) | — |
 | Huge or malicious upload | Memory, disk, zip bomb in a DOCX | Body cut off at 20 MB + 64 KB *while it is received*, chunked uploads included (`BodySizeLimitMiddleware`); exact 20 MB cap while streaming to storage; file-type sniffing; 50-page limit for PDFs before Docling runs; parse time and memory limits | ✔ (tests) |
+| S3 down or throttling | Uploads and parsing fail; the task API doesn't | Bounded SDK retries and deadlines; uploads answer `503` with `Retry-After`; parse jobs retry with backoff; `/readyz` stays green on purpose (section 6) | ✔ (tests) |
 | Slow client upload | Holds an API worker | Async API: an upload in progress doesn't block other requests | — |
 
 ## 8. Key decisions and trade-offs
@@ -518,6 +551,7 @@ during the next task.
 | psycopg 3 for everything | One driver, both sync (Alembic) and async (app) | asyncpg is somewhat faster |
 | Two queues, two worker services | Parsing (CPU, memory heavy) can't starve syncs | One more process to run; the sweeper shares the `sync` queue, so a GitHub outage delays parse-job recovery by up to a sync time limit (section 6) |
 | Keyset pagination for GitHub, one request at a time | An issue edited mid-sync can't be skipped | A big first sync is slower than fetching pages in parallel |
+| `aiobotocore` for S3 | The AWS SDK's own credential chain (IAM roles), error codes and retries, async; multipart uploads can be aborted explicitly | It pins `botocore` to a slightly older version, and brings `aiohttp` next to `httpx` |
 | Upload limit in an ASGI middleware | Cuts oversized bodies off while they arrive, chunked ones too, with little code | The file is spooled, then copied to storage (section 6) |
 | Docling, full install | Best layout quality on PDFs and DOCX | 3.9 GB worker image, ~4.5 s model load per process, ~1.4 GB per process (measured) |
 | Rule-based extraction behind a `Protocol` | Deterministic, free, testable; swap in an LLM later | Misses action items written as free-form prose |

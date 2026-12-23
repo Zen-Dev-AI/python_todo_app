@@ -31,7 +31,9 @@ from todo_app.adapters.db.session import (
 from todo_app.adapters.parsing.extractor import RoutingParser, RuleBasedExtractor
 from todo_app.adapters.queue import CeleryJobPublisher, create_celery
 from todo_app.adapters.sources.github import GitHubIssueSource
+from todo_app.adapters.storage.factory import build_storage
 from todo_app.adapters.storage.local import LocalFileStorage
+from todo_app.adapters.storage.s3 import S3FileStorage
 from todo_app.config import Settings, get_settings
 from todo_app.services.ports import DocumentParser
 
@@ -119,7 +121,7 @@ class WorkerRuntime:
 @dataclass(slots=True, kw_only=True)
 class Resources:
     uow_factory: SqlUnitOfWorkFactory
-    storage: LocalFileStorage
+    storage: LocalFileStorage | S3FileStorage
     publisher: CeleryJobPublisher
     issues: GitHubIssueSource
     extractor: RuleBasedExtractor
@@ -141,7 +143,7 @@ class Resources:
         )
         return cls(
             uow_factory=SqlUnitOfWorkFactory(create_session_factory(engine)),
-            storage=LocalFileStorage(settings.storage_dir),
+            storage=build_storage(settings),
             publisher=CeleryJobPublisher(
                 create_celery(settings), timeout_s=settings.broker_publish_timeout_s
             ),
@@ -155,6 +157,7 @@ class Resources:
         )
 
     async def aclose(self) -> None:
+        await self.storage.aclose()
         await self._http.aclose()
         await self._dispose()
 

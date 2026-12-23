@@ -26,8 +26,10 @@ from todo_app.domain.errors import (
     InvalidInputError,
     NotFoundError,
     SourceAlreadyExistsError,
+    StoredFileMissingError,
     SyncAlreadyActiveError,
     UnsupportedDocumentError,
+    UpstreamError,
     VersionConflictError,
 )
 
@@ -47,6 +49,9 @@ STATUS_BY_ERROR: list[tuple[type[DomainError], HTTPStatus]] = [
     (UnsupportedDocumentError, HTTPStatus.UNSUPPORTED_MEDIA_TYPE),
     (InvalidInputError, HTTPStatus.BAD_REQUEST),
     (DependencyUnavailableError, HTTPStatus.SERVICE_UNAVAILABLE),
+    # Our side's fault, not the client's: file storage refused us, or lost a file.
+    (UpstreamError, HTTPStatus.BAD_GATEWAY),
+    (StoredFileMissingError, HTTPStatus.INTERNAL_SERVER_ERROR),
 ]
 
 
