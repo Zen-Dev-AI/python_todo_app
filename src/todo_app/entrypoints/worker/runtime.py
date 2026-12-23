@@ -95,15 +95,18 @@ class WorkerRuntime:
             self._resources = Resources.build(self.settings)
         return self._resources
 
+    def _routing_parser(self) -> RoutingParser:
+        return RoutingParser(_build_docling, max_pages=self.settings.max_document_pages)
+
     @property
     def parser(self) -> DocumentParser:
         if self._parser is None:
-            self._parser = RoutingParser(_build_docling)
+            self._parser = self._routing_parser()
         return self._parser
 
     def preload_parser(self) -> None:
         """Build the document parser and load its models (parse workers only)."""
-        routing = RoutingParser(_build_docling)
+        routing = self._routing_parser()
         routing.load()
         self._parser = routing
 

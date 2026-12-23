@@ -131,6 +131,17 @@ class DocumentTooLargeError(DomainError):
         self.limit_bytes = limit_bytes
 
 
+class DocumentTooManyPagesError(DomainError):
+    """Found by the worker, not the API: counting pages needs a PDF library."""
+
+    code: ClassVar[str] = "document_too_many_pages"
+
+    def __init__(self, pages: int, limit: int) -> None:
+        super().__init__(f"the document has {pages} pages; the limit is {limit}")
+        self.pages = pages
+        self.limit = limit
+
+
 class UnsupportedDocumentError(DomainError):
     code: ClassVar[str] = "unsupported_document"
 

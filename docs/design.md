@@ -97,7 +97,8 @@ calls a day, 90% reads. 1,000 documents uploaded a day. 50 GitHub repositories s
 
 ### Documents
 
-- Size: average 2 MB / 10 pages, maximum 20 MB / 50 pages (enforced; larger → `413`).
+- Size: average 2 MB / 10 pages, maximum 20 MB (the API answers `413`) and,
+  for a PDF, 50 pages (the worker ends the job `dead`; see section 6).
 - Storage: 1,000 × 2 MB = **2 GB/day**, ~60 GB/month. Retention: originals deleted after 30
   days (later; v1 keeps them).
 - Parse cost: Docling on CPU with layout models, assume **~1 s/page**. Average document ≈ 10 s,
@@ -390,6 +391,14 @@ is spooled by Starlette and then copied to storage. Streaming straight to storag
 that copy (and disk space on the API host) for big uploads, at the price of owning the
 multipart parsing; worth it if uploads grow well past 20 MB.
 
+**Page limit.** A PDF over 50 pages (`TODO_MAX_DOCUMENT_PAGES`) ends its job `dead` on the
+first attempt with `document_too_many_pages`. The parse worker checks it, not the API: the
+API has no PDF library, and the `202` is already the contract for "accepted, watch the job".
+pdfium, which Docling installs, reads the count in milliseconds, before Docling starts.
+Without the limit a 200-page PDF (320 s at 1.6 s/page) would hit the 300 s time limit, which
+is retryable, and use 15 minutes of parse time before giving up. A DOCX has no page count
+until a word processor lays it out, so it is bounded only by the 20 MB and the time limit.
+
 **Extraction rules (v1):** Markdown checkboxes (`- [ ] ...`), lines starting with `TODO:`,
 `Action:` or `AI:`, list items under an "Action items" / "Next steps" heading, and
 "`<Name>` will `<verb>` ..." sentences. Assignee and due date parsed when present ("by
@@ -486,7 +495,7 @@ during the next task.
 | GitHub rate limit | `403` / `429` | Honour `x-ratelimit-reset` / `Retry-After`; ETags keep steady-state usage near zero | — |
 | DB connection exhaustion | Requests wait on the pool, then time out | Bounded pool sizes, `pool_timeout` → `503` with `Retry-After` instead of hanging; connection budget in section 3, set in `compose.yaml` ([postmortem](postmortems/2026-12-db-connection-budget.md)) | ✔ |
 | Postgres down | Everything that writes fails | `/readyz` fails; API returns `503` (`pool_timeout`, then `DependencyUnavailableError`). In a worker, an attempt that fails on the database is recorded as a retryable failure if Postgres still answers the `fail` write. If it doesn't, the task raises and Celery acks the message anyway: the job stays `queued` (claim failed) or `running` (it ran), and recovery waits for the sweeper once Postgres is back: the stale-`queued` pass after 10 minutes, or the lease (parse 7 min, sync 3.5 min) | — |
-| Huge or malicious upload | Memory, disk, zip bomb in a DOCX | Body cut off at 20 MB + 64 KB *while it is received*, chunked uploads included (`BodySizeLimitMiddleware`); exact 20 MB cap while streaming to storage; file-type sniffing; parse time and memory limits | ✔ (tests) |
+| Huge or malicious upload | Memory, disk, zip bomb in a DOCX | Body cut off at 20 MB + 64 KB *while it is received*, chunked uploads included (`BodySizeLimitMiddleware`); exact 20 MB cap while streaming to storage; file-type sniffing; 50-page limit for PDFs before Docling runs; parse time and memory limits | ✔ (tests) |
 | Slow client upload | Holds an API worker | Async API: an upload in progress doesn't block other requests | — |
 
 ## 8. Key decisions and trade-offs

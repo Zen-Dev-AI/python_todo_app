@@ -165,7 +165,7 @@ Per-file ignores keep rules strict where they matter:
 ```toml
 [tool.ty.analysis]
 # Docling is only installed in the worker image (the `parsing` extra).
-allowed-unresolved-imports = ["docling.**", "docling_core.**", "docx"]
+allowed-unresolved-imports = ["docling.**", "docling_core.**", "docx", "pypdfium2"]
 ```
 
 ty (from Astral, like uv and ruff) checks the whole tree, tests included.

@@ -304,8 +304,9 @@ optional extra that only the parse worker image installs. `RoutingParser`
 takes the builder as a callable, so Markdown never loads Docling at all:
 
 ```python
-    def __init__(self, build_default: Callable[[], DocumentParser]) -> None:
         self._build_default = build_default
+        self._max_pages = max_pages
+        self._count_pages = count_pages
         self._default: DocumentParser | None = None
         self._plain = PlainTextParser()
 ```

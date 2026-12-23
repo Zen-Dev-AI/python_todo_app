@@ -129,7 +129,7 @@ python-version = "3.14"
 
 [tool.ty.analysis]
 # Docling is only installed in the worker image (the `parsing` extra).
-allowed-unresolved-imports = ["docling.**", "docling_core.**", "docx"]
+allowed-unresolved-imports = ["docling.**", "docling_core.**", "docx", "pypdfium2"]
 
 [tool.ty.src]
 include = ["src", "packages/action_items/src", "tests", "tools", "observability", "loadtest", "scripts", "docker", "chaos"]

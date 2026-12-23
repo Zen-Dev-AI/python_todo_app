@@ -18,6 +18,7 @@ from httpx import Response
 
 from tests.conftest import chunks_of
 from tests.fakes import TextParser
+from todo_app.adapters.parsing.extractor import RoutingParser
 from todo_app.adapters.queue import CeleryJobPublisher, create_celery
 from todo_app.adapters.storage.local import LocalFileStorage
 from todo_app.config import Settings
@@ -42,7 +43,9 @@ def rt(settings: Settings, clean_db: None) -> Iterator[WorkerRuntime]:
     runtime_module.shutdown()
 
 
-def submit(rt: WorkerRuntime, data: bytes = NOTES) -> ImportJob:
+def submit(
+    rt: WorkerRuntime, data: bytes = NOTES, filename: str = "notes.md"
+) -> ImportJob:
     res = rt.resources
     limits = documents.UploadLimits(
         max_bytes=10_000, max_attempts=2, publish_grace=timedelta(0)
@@ -53,7 +56,7 @@ def submit(rt: WorkerRuntime, data: bytes = NOTES) -> ImportJob:
             res.storage,
             res.publisher,
             owner_id="alice",
-            filename="notes.md",
+            filename=filename,
             chunks=chunks_of(data),
             limits=limits,
         )
@@ -112,6 +115,22 @@ def test_parse_task_failures(
     tasks.parse_document.run(str(submitted.id))
     failed = job(rt, submitted.id)
     assert (failed.status, failed.error_code) == (status, code)
+
+
+def test_a_pdf_with_too_many_pages_is_dead_at_once(rt: WorkerRuntime) -> None:
+    limit = rt.settings.max_document_pages
+    rt._parser = RoutingParser(
+        TextParser, max_pages=limit, count_pages=lambda _: limit + 1
+    )
+    submitted = submit(rt, b"%PDF-1.7 ...", "long.pdf")
+    tasks.parse_document.run(str(submitted.id))
+    failed = job(rt, submitted.id)
+    assert (failed.status, failed.attempts, failed.error_code) == (
+        JobStatus.DEAD,
+        1,
+        "document_too_many_pages",
+    )
+    assert failed.error_detail == "the document has 51 pages; the limit is 50"
 
 
 def test_parse_task_with_a_missing_file_fails_at_once(rt: WorkerRuntime) -> None:

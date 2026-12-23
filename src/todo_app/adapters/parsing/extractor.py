@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import PurePath
 
 import action_items
+from todo_app.adapters.parsing.pages import count_pdf_pages
+from todo_app.domain.errors import DocumentTooManyPagesError
 from todo_app.services.ports import DocumentParser, ExtractedItem
 
 
@@ -34,12 +36,23 @@ class RoutingParser:
     Docling adds nothing for Markdown, and it re-renders it the CommonMark
     way, where a line right after a list item belongs to that item: "- a\\nTODO:
     b" would become one item. The original text is what the author wrote.
+
+    A PDF over ``max_pages`` is refused before Docling sees it: parsing costs
+    seconds per page, and one that can't finish in time would be retried.
     """
 
     MARKDOWN = frozenset({".md", ".markdown"})
 
-    def __init__(self, build_default: Callable[[], DocumentParser]) -> None:
+    def __init__(
+        self,
+        build_default: Callable[[], DocumentParser],
+        *,
+        max_pages: int,
+        count_pages: Callable[[bytes], int | None] = count_pdf_pages,
+    ) -> None:
         self._build_default = build_default
+        self._max_pages = max_pages
+        self._count_pages = count_pages
         self._default: DocumentParser | None = None
         self._plain = PlainTextParser()
 
@@ -50,6 +63,11 @@ class RoutingParser:
         return self._default
 
     def to_markdown(self, filename: str, data: bytes) -> str:
-        if PurePath(filename).suffix.lower() in self.MARKDOWN:
+        suffix = PurePath(filename).suffix.lower()
+        if suffix in self.MARKDOWN:
             return self._plain.to_markdown(filename, data)
+        if suffix == ".pdf":
+            pages = self._count_pages(data)
+            if pages is not None and pages > self._max_pages:
+                raise DocumentTooManyPagesError(pages, self._max_pages)
         return self.load().to_markdown(filename, data)

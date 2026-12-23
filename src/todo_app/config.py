@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     storage_dir: Path = Path("data/uploads")
     max_upload_bytes: int = Field(default=20 * 1024 * 1024, gt=0)
 
+    # PDFs only (a DOCX has no fixed pages). Checked by the parse worker before
+    # Docling runs; at ~1.6 s/page it keeps a parse well inside its time limit.
+    max_document_pages: int = Field(default=50, ge=1)
+
     # Jobs.
     job_max_attempts: int = Field(default=3, ge=1)
     job_publish_grace_s: int = Field(default=30, ge=0)

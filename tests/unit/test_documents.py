@@ -5,8 +5,12 @@ from datetime import timedelta
 import pytest
 
 from tests.conftest import chunks_of
-from tests.fakes import FakePublisher, MemoryStorage
-from todo_app.domain.errors import DocumentTooLargeError, UnsupportedDocumentError
+from tests.fakes import FakePublisher, MemoryStorage, TextParser
+from todo_app.domain.errors import (
+    DocumentTooLargeError,
+    DocumentTooManyPagesError,
+    UnsupportedDocumentError,
+)
 from todo_app.domain.models import DocumentType
 from todo_app.services import documents, jobs
 from todo_app.services.ports import UnitOfWork
@@ -94,12 +98,58 @@ def test_routing_parser_skips_docling_for_markdown() -> None:
         built.append("yes")
         return Docling()
 
-    parser = RoutingParser(build)
+    parser = RoutingParser(build, max_pages=50, count_pages=lambda _: 1)
     assert parser.to_markdown("notes.MD", b"- a\nTODO: b") == "- a\nTODO: b"
     assert built == []  # Docling not even loaded
     assert parser.to_markdown("notes.pdf", b"%PDF") == "docling:notes.pdf"
     assert parser.to_markdown("notes.docx", b"PK") == "docling:notes.docx"
     assert built == ["yes"]  # built once, reused
+
+
+def test_a_pdf_over_the_page_limit_never_reaches_docling() -> None:
+    from todo_app.adapters.parsing.extractor import RoutingParser
+
+    def build() -> TextParser:
+        raise AssertionError("Docling loaded")
+
+    parser = RoutingParser(build, max_pages=50, count_pages=lambda _: 51)
+    with pytest.raises(DocumentTooManyPagesError, match="51 pages; the limit is 50"):
+        parser.to_markdown("Long.PDF", b"%PDF-")
+
+
+@pytest.mark.parametrize(
+    ("filename", "pages"), [("a.pdf", 50), ("broken.pdf", None), ("a.docx", 999)]
+)
+def test_documents_within_the_page_limit_are_parsed(
+    filename: str, pages: int | None
+) -> None:
+    """At the limit; a PDF pdfium can't open (Docling reports it better); and
+    a DOCX, which has no pages to count."""
+    from todo_app.adapters.parsing.extractor import RoutingParser
+
+    parser = RoutingParser(TextParser, max_pages=50, count_pages=lambda _: pages)
+    assert parser.to_markdown(filename, b"text") == "text"
+
+
+def blank_pdf(pages: int) -> bytes:
+    kids = " ".join(f"{n} 0 R" for n in range(3, pages + 3))
+    objects = [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        f"<</Type/Pages/Kids[{kids}]/Count {pages}>>",
+        *["<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]>>"] * pages,
+    ]
+    body = "".join(f"{n} 0 obj\n{o}\nendobj\n" for n, o in enumerate(objects, 1))
+    return f"%PDF-1.4\n{body}trailer\n<</Root 1 0 R>>\n%%EOF\n".encode()
+
+
+@pytest.mark.docling
+def test_counting_the_pages_of_a_real_pdf() -> None:
+    """Run with `uv run --with pypdfium2 python -m pytest -m docling`."""
+    pytest.importorskip("pypdfium2")
+    from todo_app.adapters.parsing.pages import count_pdf_pages
+
+    assert count_pdf_pages(blank_pdf(51)) == 51
+    assert count_pdf_pages(b"%PDF-1.7\n" + bytes(range(256))) is None
 
 
 def test_timeouts_are_found_inside_wrapped_errors() -> None:
