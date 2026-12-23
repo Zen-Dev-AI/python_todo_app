@@ -110,8 +110,9 @@ class Source:
     repo_name: str
     enabled: bool = True
     etag: str | None = None
-    # GitHub's ``since`` parameter for the next sync: the newest ``updated_at``
-    # seen so far (GitHub's clock, not ours, so clock skew can't lose updates).
+    # GitHub's ``since`` parameter for the next sync: the ``updated_at`` of the
+    # last item read, pull requests included (GitHub's clock, not ours, so
+    # clock skew can't lose updates).
     # It only moves when something changed, so an unchanged repository keeps
     # the same URL and the stored ETag keeps matching (304, free).
     sync_cursor: datetime | None = None

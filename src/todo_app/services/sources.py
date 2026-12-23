@@ -189,7 +189,7 @@ async def run_sync(
         )
         latest = latest_by_id(batch.issues)
         tasks = [issue_to_task(source, issue, job.id) for issue in latest]
-        cursor = max((i.updated_at for i in latest), default=None)
+        cursor = batch.cursor
         if source.sync_cursor is not None and (
             cursor is None or cursor < source.sync_cursor
         ):

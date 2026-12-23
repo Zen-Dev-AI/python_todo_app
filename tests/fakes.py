@@ -81,9 +81,10 @@ class FakeIssueSource:
         if self.error is not None:
             raise self.error
         if etag is not None and etag == self.etag:
-            return IssueBatch(issues=[], etag=etag, not_modified=True)
+            return IssueBatch(issues=[], cursor=since, etag=etag, not_modified=True)
         visible = [i for i in self.issues if since is None or i.updated_at >= since]
-        return IssueBatch(issues=visible, etag=self.etag)
+        cursor = max((i.updated_at for i in visible), default=since)
+        return IssueBatch(issues=visible, cursor=cursor, etag=self.etag)
 
 
 @dataclass

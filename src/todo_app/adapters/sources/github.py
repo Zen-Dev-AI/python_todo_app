@@ -13,8 +13,8 @@ How a fetch works:
    ``since`` is inclusive, so the overlap is deduplicated by issue ID. Only
    when a whole page shares one timestamp does it fall back to ``page=N+1``.
 3. At most ``MAX_REQUESTS`` pages (5,000 issues) per sync. The rest arrive in
-   the next sync: the cursor is the last ``updated_at`` read, so nothing is
-   skipped, it is only later.
+   the next sync: the cursor is the ``updated_at`` of the last item read, pull
+   requests included, so every sync starts where the last one stopped.
 4. Each request retries transient failures (connection errors, 5xx) with
    tenacity; a rate limit becomes ``RateLimitedError`` with the reset time, so
    the job is retried *after* the reset instead of hammering GitHub. The whole
@@ -77,6 +77,10 @@ def _page(
     if since is not None:
         query["since"] = since.astimezone(UTC).isoformat().replace("+00:00", "Z")
     return query
+
+
+def _has_next(response: httpx.Response) -> bool:
+    return 'rel="next"' in response.headers.get("link", "")
 
 
 def _rate_limit_reset(response: httpx.Response) -> datetime | None:
@@ -159,8 +163,11 @@ class GitHubIssueSource:
     ) -> IssueBatch:
         first = await self._get(path, _page(params, since, 1), etag=etag)
         if first.status_code == 304:
-            return IssueBatch(issues=[], etag=etag, not_modified=True)
+            return IssueBatch(issues=[], cursor=since, etag=etag, not_modified=True)
 
+        # The ETag covers page 1 only. If there are more pages, page 1 can stay
+        # the same while a later one changes, and a 304 would hide it.
+        page_one_is_all = not _has_next(first)
         issues: dict[int, Issue] = {}
         response, cursor, page = first, since, 1
         for request in range(1, MAX_REQUESTS + 1):
@@ -172,21 +179,28 @@ class GitHubIssueSource:
                     or issue.updated_at >= issues[issue.id].updated_at
                 ):
                     issues[issue.id] = issue
-            if not raw or 'rel="next"' not in response.headers.get("link", ""):
+            if not raw:
                 break
-            if request == MAX_REQUESTS:
-                log.warning("github_sync_truncated", path=path, issues=len(issues))
-                break
-            # Pull requests count: they're in the same sorted list.
+            # Pull requests count: they're in the same sorted list, and a
+            # cursor that ignored them would stay behind a long run of them.
             last = datetime.fromisoformat(raw[-1]["updated_at"])
             if cursor is None or last > cursor:
                 cursor, page = last, 1
             else:  # a full page with one timestamp: step through it by number
                 page += 1
+            if not _has_next(response):
+                break
+            if request == MAX_REQUESTS:
+                log.warning("github_sync_truncated", path=path, issues=len(issues))
+                break
             response = await self._get(path, _page(params, cursor, page))
 
         ordered = sorted(issues.values(), key=lambda i: (i.updated_at, i.id))
-        return IssueBatch(issues=ordered, etag=first.headers.get("etag"))
+        return IssueBatch(
+            issues=ordered,
+            cursor=cursor,
+            etag=first.headers.get("etag") if page_one_is_all else None,
+        )
 
     async def _get(
         self, path: str, params: dict[str, str | int], *, etag: str | None = None

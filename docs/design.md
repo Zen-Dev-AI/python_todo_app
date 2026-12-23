@@ -408,9 +408,10 @@ replace it later.
    ([postmortem](postmortems/2026-12-github-outage-retry-storm.md)). A partial unique index (`source_id WHERE status IN ('pending',
    'queued', 'running')`) makes "one active sync per source" a database rule, not a race.
 2. Worker: `GET /repos/{owner}/{repo}/issues?state=all&sort=updated&direction=asc&since=<cursor>
-   &per_page=100` with `If-None-Match: <etag>`. `304` → nothing to do. The cursor is the
-   newest `updated_at` seen, from GitHub's own clock (not ours, so clock skew can't skip
-   issues). Pull requests (the issues API returns both) are skipped.
+   &per_page=100` with `If-None-Match: <etag>`. `304` → nothing to do, the cursor stays. The
+   cursor is the `updated_at` of the last item read, from GitHub's own clock (not ours, so
+   clock skew can't skip issues). The issues API returns pull requests too: they don't
+   become tasks, but they do move the cursor.
 3. Keep one copy per issue ID (the newest), then upsert tasks by `external_key`; closed
    issue → task `done`. Unchanged rows aren't rewritten (`ON CONFLICT ... DO UPDATE ...
    WHERE ... IS DISTINCT FROM`). The dedupe matters: Postgres refuses an upsert that touches
@@ -427,9 +428,27 @@ again later and is deduplicated. Only a full page with a single timestamp falls 
 `page=N+1`. Requests are sequential: each depends on the last, and GitHub asks clients not
 to send concurrent requests. The whole sync runs under `asyncio.timeout`.
 
-At most 50 requests (5,000 issues) per sync. Past that, the sync stops and saves the cursor
-at the last issue it read: nothing is skipped, the rest arrive in the next syncs (15 minutes
-apart), and `github_sync_truncated` is logged.
+At most 50 requests (5,000 items, pull requests included) per sync. Past that, the sync
+stops, logs `github_sync_truncated`, and saves the cursor at the last *item* it read; the
+rest arrive in the next syncs (15 minutes apart).
+
+The cursor and the ETag have to count pull requests, or a sync gets stuck for good. The
+first version saved the newest *issue's* `updated_at`, and failed two ways:
+
+- 100+ pull requests updated after the last issue: page 1 is all pull requests and never
+  changes, so its ETag always matches, and a new issue on page 2 is never read.
+- 5,000 pull requests in a row: the cursor never moves, so every sync stops at the same
+  place.
+
+A third case has the same cause as the first: a bulk edit can give 100+ items one timestamp,
+which fills page 1 even with the right cursor. So the ETag is saved only when page 1 was the
+whole result. After a sync of several pages the next one sends no ETag and costs a normal
+request or two; a quiet repository is back to free `304`s one sync later.
+
+What remains: more than 5,000 items sharing one second can't be passed (the cursor is a
+timestamp), and an item edited *while* a page-by-number fallback is stepping through one
+timestamp can shift its neighbour out of the read. Both need a bulk edit of a kind we haven't
+seen; the first is visible as a repeating `github_sync_truncated`.
 
 Retries (tenacity, exponential backoff with jitter) on connection errors and `5xx`; on
 `403`/`429` with `x-ratelimit-remaining: 0` the job is rescheduled for `x-ratelimit-reset`

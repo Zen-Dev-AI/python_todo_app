@@ -66,6 +66,7 @@ async def test_since_and_etag_are_sent(source: GitHubIssueSource) -> None:
 
     assert batch.not_modified
     assert batch.etag == '"abc"'
+    assert batch.cursor == since  # nothing read, so it stays
     request = route.calls.last.request
     assert request.headers["if-none-match"] == '"abc"'
     assert request.url.params["since"] == "2026-12-01T09:30:00Z"
@@ -97,6 +98,17 @@ async def test_pages_are_read_by_keyset(source: GitHubIssueSource) -> None:
     assert [i.number for i in batch.issues] == [1, 2, 3]
     assert route.call_count == 2
     assert all(c.request.url.params["page"] == "1" for c in route.calls)
+
+
+@respx.mock
+async def test_a_trailing_pull_request_moves_the_cursor(
+    source: GitHubIssueSource,
+) -> None:
+    pull = raw_issue(2, pr=True, updated="2026-12-01T11:00:00Z")
+    respx.get(URL).respond(json=[raw_issue(1), pull])
+    batch = await source.fetch_issues("acme", "api", since=None, etag=None)
+    assert [i.number for i in batch.issues] == [1]
+    assert batch.cursor == datetime(2026, 12, 1, 11, tzinfo=UTC)
 
 
 @respx.mock

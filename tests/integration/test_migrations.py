@@ -5,7 +5,7 @@ import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 
 from tests.integration.conftest import alembic_config
 from todo_app.adapters.db.tables import Base
@@ -31,6 +31,25 @@ def test_upgrade_downgrade_upgrade(scratch_db: str) -> None:
     command.upgrade(config, "head")
     assert "tasks" in inspect(engine).get_table_names()
     engine.dispose()
+
+
+def test_stored_etags_are_forgotten_once(scratch_db: str) -> None:
+    """A source already stuck on a bad ETag must be freed by the upgrade."""
+    config = alembic_config(scratch_db)
+    command.upgrade(config, "8d1e6b0c5a92")
+    engine = create_engine(scratch_db)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO sources (id, owner_id, provider, repo_owner, repo_name, etag)"
+                " VALUES (gen_random_uuid(), 'alice', 'github', 'acme', 'api', '\"x\"')"
+            )
+        )
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        etags = conn.execute(text("SELECT etag FROM sources")).scalars().all()
+    engine.dispose()
+    assert etags == [None]
 
 
 def test_models_match_migrations(migrated: str) -> None:

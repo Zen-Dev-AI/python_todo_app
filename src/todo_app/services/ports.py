@@ -310,6 +310,12 @@ class Issue:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class IssueBatch:
     issues: list[Issue]
+    # Where the next fetch starts (its ``since``): the ``updated_at`` of the
+    # last item read, including items the source leaves out of ``issues``
+    # (pull requests). ``since`` itself if nothing newer was read.
+    cursor: datetime | None
+    # For the next fetch, or ``None`` if a match wouldn't prove that nothing
+    # changed.
     etag: str | None
     not_modified: bool = False
 

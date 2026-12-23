@@ -43,6 +43,10 @@ touched: dict[tuple[str, str, int], datetime] = {}
 stats = {"requests": 0, "not_modified": 0, "errors": 0}
 
 
+def is_pull_request(number: int) -> bool:
+    return number % 10 == 0
+
+
 def _issue(owner: str, repo: str, number: int) -> dict[str, Any]:
     seed = int(hashlib.sha256(f"{owner}/{repo}".encode()).hexdigest()[:8], 16)
     updated = touched.get((owner, repo, number), BASE_TIME + timedelta(minutes=number))
@@ -55,7 +59,7 @@ def _issue(owner: str, repo: str, number: int) -> dict[str, Any]:
         "html_url": f"https://github.com/{owner}/{repo}/issues/{number}",
         "updated_at": updated.isoformat().replace("+00:00", "Z"),
     }
-    if number % 10 == 0:
+    if is_pull_request(number):
         issue["pull_request"] = {"url": "..."}
     return issue
 

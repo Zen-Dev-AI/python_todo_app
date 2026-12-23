@@ -130,7 +130,7 @@ copy-and-override:
 ## `max(..., default=)` and sort keys
 
 ```python
-        cursor = max((i.updated_at for i in latest), default=None)
+        cursor = max((i.updated_at for i in visible), default=since)
 ```
 
 Without `default`, `max` of an empty iterable raises `ValueError`.
