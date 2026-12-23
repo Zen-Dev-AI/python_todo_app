@@ -7,6 +7,7 @@ the database decides atomically, so two workers can't both win.
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta
+from itertools import batched
 from typing import Any, cast
 from uuid import UUID
 
@@ -157,6 +158,11 @@ def _constraint_name(exc: IntegrityError) -> str | None:
 # --- Tasks -----------------------------------------------------------------------
 
 
+# Postgres allows 65,535 parameters per statement, and a task has 12 columns: a
+# full sync (5,000 issues) would be close to the limit in one statement.
+UPSERT_CHUNK = 1_000
+
+
 class SqlTaskRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -213,8 +219,16 @@ class SqlTaskRepository:
         return _affected(result) == 1
 
     async def upsert_external(self, tasks: Sequence[Task]) -> UpsertStats:
-        if not tasks:
-            return UpsertStats()
+        created = updated = 0
+        # All in the caller's transaction, so still all or nothing.
+        for chunk in batched(tasks, UPSERT_CHUNK, strict=False):
+            flags = await self._upsert_chunk(chunk)
+            created += sum(flags)
+            updated += len(flags) - sum(flags)
+        return UpsertStats(created, updated, len(tasks) - created - updated)
+
+    async def _upsert_chunk(self, tasks: Sequence[Task]) -> Sequence[bool]:
+        """One flag per row written: ``True`` if inserted, ``False`` if updated."""
         stmt = pg_insert(TaskRow).values([_task_values(task) for task in tasks])
         excluded = stmt.excluded
         changed = or_(
@@ -243,10 +257,7 @@ class SqlTaskRepository:
             literal_column("(xmax = 0)").label("inserted")
         )
         result = await self._session.execute(stmt)
-        flags = result.scalars().all()
-        created = sum(1 for inserted in flags if inserted)
-        updated = len(flags) - created
-        return UpsertStats(created, updated, len(tasks) - len(flags))
+        return result.scalars().all()
 
 
 # --- Documents -------------------------------------------------------------------

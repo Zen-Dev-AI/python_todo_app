@@ -137,8 +137,3 @@ def _exc_info(value: object) -> Any:
     if value is True:
         return sys.exc_info()
     return value if isinstance(value, tuple) else None
-
-
-def get_logger(name: str | None = None, **initial: Any) -> structlog.stdlib.BoundLogger:
-    """Return a structlog logger, optionally with values bound to it."""
-    return structlog.stdlib.get_logger(name).bind(**initial)

@@ -83,23 +83,15 @@ slightly differently in `format()` and `str()`.
 Compare enum members with `is`, as `_requeue_lost` does (`j.kind is kind`).
 Every member is a singleton, so identity is exact and cheap.
 
-An enum can also carry behaviour:
+A named group of members is a constant next to the enum:
 
 ```python
-    @property
-    def is_active(self) -> bool:
-        return self in ACTIVE_JOB_STATUSES
-
-
 ACTIVE_JOB_STATUSES = frozenset(
     {JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RUNNING}
 )
 ```
 
-The property refers to `ACTIVE_JOB_STATUSES` before that name is defined. That
-works because the name is looked up when the property *runs*, not when the
-class is defined. A `frozenset` is an immutable, hashable set: the right type
-for a constant.
+A `frozenset` is an immutable, hashable set: the right type for a constant.
 
 ## `Protocol`: structural typing (duck typing that the checker verifies)
 

@@ -143,10 +143,6 @@ class JobStatus(StrEnum):
     SUCCEEDED = "succeeded"
     DEAD = "dead"  # gave up: non-retryable error or out of attempts
 
-    @property
-    def is_active(self) -> bool:
-        return self in ACTIVE_JOB_STATUSES
-
 
 ACTIVE_JOB_STATUSES = frozenset(
     {JobStatus.PENDING, JobStatus.QUEUED, JobStatus.RUNNING}

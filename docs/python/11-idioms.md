@@ -102,14 +102,10 @@ A dict comprehension over a product of two enums:
 A generator expression inside `sum` and `any`, with no list built:
 
 ```python
-        created = sum(1 for inserted in flags if inserted)
-```
-
-```python
         return sum(job.kind is kind for job in self.published)
 ```
 
-The second relies on `bool` being a subclass of `int` (`True == 1`).
+This relies on `bool` being a subclass of `int` (`True == 1`).
 
 ## Dict merge operators (3.9+)
 

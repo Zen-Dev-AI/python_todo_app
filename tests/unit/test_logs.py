@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 import structlog
 
-from todo_app.logs import FlattenStructlogRecords, configure_logging, get_logger
+from todo_app.logs import FlattenStructlogRecords, configure_logging
 
 
 class Capture(logging.Handler):
@@ -30,7 +30,7 @@ def test_structlog_record_is_flattened(captured: Any) -> None:
     plain, flat = captured
     structlog.contextvars.bind_contextvars(request_id="r1")
 
-    get_logger("todo_app.test").info(
+    structlog.stdlib.get_logger("todo_app.test").info(
         "job_failed", job_id="j1", attempts=2, filename="a.pdf", extra={"x": 1}
     )
 
@@ -50,7 +50,7 @@ def test_structlog_record_is_flattened(captured: Any) -> None:
 
 def test_exceptions_survive(captured: Any) -> None:
     _, flat = captured
-    get_logger().error("parse_failed", exc_info=ValueError("boom"))
+    structlog.stdlib.get_logger().error("parse_failed", exc_info=ValueError("boom"))
     (record,) = flat.records
     assert record.exc_info is not None
     assert record.exc_info[0] is ValueError

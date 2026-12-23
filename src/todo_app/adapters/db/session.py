@@ -101,10 +101,6 @@ class SqlUnitOfWork:
         assert self._session is not None, "use the unit of work inside `async with`"
         await self._session.commit()
 
-    async def rollback(self) -> None:
-        assert self._session is not None, "use the unit of work inside `async with`"
-        await self._session.rollback()
-
 
 class SqlUnitOfWorkFactory:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
