@@ -321,7 +321,7 @@ the commit and not find the row.
 
 The gap: if the process dies, or Redis is down, between the commit and the publish, the job
 stays `pending` forever. The **sweeper** (a beat task every 30 seconds) closes that gap. It
-does three things:
+does four things:
 
 1. `running` jobs whose `lease_expires_at` has passed (the worker died or hung) end their
    attempt as `worker_lost`: back to `pending` with the same backoff as any failure, or
@@ -337,9 +337,18 @@ does three things:
    wrong costs one harmless duplicate.
 4. Expired idempotency keys are deleted.
 
-The sweeper locks the rows it works on with `FOR UPDATE SKIP LOCKED`, so two sweepers can run
-at once without publishing the same job twice. This is a lighter version of the
-transactional outbox pattern; the job table *is* the outbox.
+The sweeper publishes each job in its own short transaction: lock the row (`FOR UPDATE SKIP
+LOCKED`, so two sweepers never send the same job), publish, mark it, commit. A worker that
+receives the message at once waits for that one commit, not for a batch of 100. The order
+matters: published but not marked (a crash) means a duplicate next time, which the claim
+makes harmless; marked but not published would lose the job. The lock is held across the
+publish (milliseconds, at most `TODO_BROKER_PUBLISH_TIMEOUT_S`) because otherwise a worker
+could claim the job, fail and put it back to `pending` before the sweeper's update, which
+would mark it `queued` with no message behind it. Counting `queued` jobs and asking the
+broker for its depth hold no locks; each stale job is checked again once locked. The cost is
+a transaction per job, up to 100 a sweep.
+
+This is a lighter version of the transactional outbox pattern; the job table *is* the outbox.
 
 ### Celery settings that matter
 

@@ -289,13 +289,11 @@ backlog, that is *every* job, every sweep, so the queue doubles with
 duplicates. The fixed version compares the database with the broker:
 
 ```python
-            missing = queued[kind] - depth
-            if missing <= 0:
-                log.info(
-                    "queued_jobs_waiting", kind=kind, queued=queued[kind], depth=depth
-                )
-                continue
-            republish.extend(candidates[:missing])  # oldest first
+        missing = queued[kind] - depth
+        if missing <= 0:
+            log.info("queued_jobs_waiting", kind=kind, queued=queued[kind], depth=depth)
+            continue
+        republish.extend(candidates[:missing])  # oldest first
 ```
 
 Recovery code runs exactly when the system is already under stress. Make sure

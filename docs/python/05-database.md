@@ -228,9 +228,9 @@ whether I inserted" variant, used for deduplicating documents by SHA-256.
 
 ```python
             .order_by(ImportJobRow.available_at)
-            .limit(limit)
+            .limit(1)
             # Several sweepers can run without publishing the same job twice:
-            # each locks its own rows and skips rows another has locked.
+            # each locks its own row and skips rows another has locked.
             .with_for_update(skip_locked=True)
 ```
 
@@ -238,6 +238,11 @@ whether I inserted" variant, used for deduplicating documents by SHA-256.
 second sweeper skip those rows instead of waiting for them, so N sweepers
 split the work rather than queueing behind each other. This pattern is how
 Postgres-backed queues such as Procrastinate, Oban and graphile-worker work.
+
+Why `limit(1)`? The sweeper publishes to the broker while it holds the lock, so
+the lock lasts as long as that I/O. With 100 rows in one transaction, a worker
+that received the first message waited for all 100 publishes. One row per
+transaction costs more commits and keeps each lock to milliseconds.
 
 ## Savepoints: an expected failure without losing the transaction
 

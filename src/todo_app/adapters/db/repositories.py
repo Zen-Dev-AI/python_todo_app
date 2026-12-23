@@ -568,20 +568,20 @@ class SqlJobRepository:
         )
         return JobStatus(status) if status is not None else None
 
-    async def due_for_publish(self, now: datetime, *, limit: int) -> list[ImportJob]:
-        rows = await self._session.scalars(
+    async def lock_due_for_publish(self, now: datetime) -> ImportJob | None:
+        row = await self._session.scalar(
             select(ImportJobRow)
             .where(
                 ImportJobRow.status == JobStatus.PENDING.value,
                 ImportJobRow.available_at <= now,
             )
             .order_by(ImportJobRow.available_at)
-            .limit(limit)
+            .limit(1)
             # Several sweepers can run without publishing the same job twice:
-            # each locks its own rows and skips rows another has locked.
+            # each locks its own row and skips rows another has locked.
             .with_for_update(skip_locked=True)
         )
-        return [_job(row) for row in rows]
+        return _job(row) if row else None
 
     async def expired_leases(self, now: datetime, *, limit: int) -> list[ImportJob]:
         rows = await self._session.scalars(
@@ -606,9 +606,20 @@ class SqlJobRepository:
             )
             .order_by(ImportJobRow.updated_at)
             .limit(limit)
-            .with_for_update(skip_locked=True)
         )
         return [_job(row) for row in rows]
+
+    async def lock_stale_queued(self, job_id: UUID, queued_before: datetime) -> bool:
+        locked = await self._session.scalar(
+            select(ImportJobRow.id)
+            .where(
+                ImportJobRow.id == job_id,
+                ImportJobRow.status == JobStatus.QUEUED.value,
+                ImportJobRow.updated_at < queued_before,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        return locked is not None
 
     async def touch_queued(self, job_id: UUID) -> None:
         await self._transition(job_id, from_=JobStatus.QUEUED)

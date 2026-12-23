@@ -159,16 +159,20 @@ class JobRepository(Protocol):
         """
         ...
 
-    async def due_for_publish(
-        self, now: datetime, *, limit: int
-    ) -> list[ImportJob]: ...
+    async def lock_due_for_publish(self, now: datetime) -> ImportJob | None:
+        """Lock the pending job that has been due longest, skipping locked ones."""
+        ...
 
     async def expired_leases(self, now: datetime, *, limit: int) -> list[ImportJob]: ...
 
     async def stale_queued(
         self, queued_before: datetime, *, limit: int
     ) -> list[ImportJob]:
-        """Queued jobs nobody has claimed since ``queued_before`` (locked rows)."""
+        """Queued jobs nobody has claimed since ``queued_before``, oldest first."""
+        ...
+
+    async def lock_stale_queued(self, job_id: UUID, queued_before: datetime) -> bool:
+        """Lock the job if it is still stale and nobody else has it locked."""
         ...
 
     async def touch_queued(self, job_id: UUID) -> None:

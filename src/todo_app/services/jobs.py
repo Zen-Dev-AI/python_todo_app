@@ -386,18 +386,16 @@ async def sweep(
         )
 
     published = 0
-    async with uow_factory() as uow:
-        # The rows stay locked (FOR UPDATE SKIP LOCKED) until commit, so a
-        # second sweeper running at the same time skips them.
-        for job in await uow.jobs.due_for_publish(now, limit=batch):
-            try:
-                await publisher.publish(job)
-            except DependencyUnavailableError as exc:
-                log.warning("sweep_publish_failed", error=str(exc))
+    for _ in range(batch):
+        # One transaction per job, so a worker that receives the message waits
+        # for this job's commit only, not for the whole batch.
+        async with uow_factory() as uow:
+            job = await uow.jobs.lock_due_for_publish(now)
+            if job is None or not await _publish_locked(publisher, job):
                 break
             await uow.jobs.mark_queued(job.id)
-            published += 1
-        await uow.commit()
+            await uow.commit()
+        published += 1
     if published:
         log.info("jobs_republished", count=published)
 
@@ -414,6 +412,23 @@ async def sweep(
         requeued=requeued,
         keys_purged=purged,
     )
+
+
+async def _publish_locked(publisher: JobPublisher, job: ImportJob) -> bool:
+    """Publish a job whose row the caller has locked. ``False``: broker down.
+
+    Publish first, mark second: a crash in between leaves the row as it was, so
+    the next sweep sends it again (a harmless duplicate). The other order would
+    lose the job. The lock is held across the publish so that a fast worker
+    can't claim the job, fail and return it to pending before the caller's
+    update, which would then mark it queued with no message behind it.
+    """
+    try:
+        await publisher.publish(job)
+    except DependencyUnavailableError as exc:
+        log.warning("sweep_publish_failed", error=str(exc))
+        return False
+    return True
 
 
 async def _requeue_lost(
@@ -436,40 +451,43 @@ async def _requeue_lost(
     can't be known; re-publishing an old one is the best guess, and a wrong
     guess only means a harmless duplicate.)
     """
-    requeued = 0
-    async with uow_factory() as uow:
+    cutoff = now - requeue_after
+    async with uow_factory() as uow:  # a snapshot: nothing locked
         queued = await uow.jobs.count_queued()
-        stale = await uow.jobs.stale_queued(now - requeue_after, limit=batch)
-        republish: list[ImportJob] = []
-        for kind in JobKind:
-            candidates = [j for j in stale if j.kind is kind]
-            if not candidates:
+        stale = await uow.jobs.stale_queued(cutoff, limit=batch)
+
+    republish: list[ImportJob] = []
+    for kind in JobKind:
+        candidates = [j for j in stale if j.kind is kind]
+        if not candidates:
+            continue
+        try:
+            depth = await publisher.queue_depth(kind)
+        except DependencyUnavailableError as exc:
+            log.warning("sweep_queue_depth_failed", kind=kind, error=str(exc))
+            continue
+        missing = queued[kind] - depth
+        if missing <= 0:
+            log.info("queued_jobs_waiting", kind=kind, queued=queued[kind], depth=depth)
+            continue
+        republish.extend(candidates[:missing])  # oldest first
+
+    requeued: list[str] = []
+    for job in republish:
+        async with uow_factory() as uow:
+            # Check again under the lock: since the snapshot, a worker may have
+            # claimed the job or another sweeper re-published it.
+            if not await uow.jobs.lock_stale_queued(job.id, cutoff):
                 continue
-            try:
-                depth = await publisher.queue_depth(kind)
-            except DependencyUnavailableError as exc:
-                log.warning("sweep_queue_depth_failed", kind=kind, error=str(exc))
-                continue
-            missing = queued[kind] - depth
-            if missing <= 0:
-                log.info(
-                    "queued_jobs_waiting", kind=kind, queued=queued[kind], depth=depth
-                )
-                continue
-            republish.extend(candidates[:missing])  # oldest first
-        for job in republish:
-            try:
-                await publisher.publish(job)
-            except DependencyUnavailableError as exc:
-                log.warning("sweep_publish_failed", error=str(exc))
+            if not await _publish_locked(publisher, job):
                 break
             await uow.jobs.touch_queued(job.id)
-            requeued += 1
-        await uow.commit()
+            await uow.commit()
+        requeued.append(str(job.id))
     if requeued:
         log.warning(
             "stale_jobs_requeued",
-            count=requeued,
-            job_ids=[str(j.id) for j in republish[:requeued]],
+            count=len(requeued),
+            job_ids=requeued,
         )
-    return requeued
+    return len(requeued)

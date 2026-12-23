@@ -1,6 +1,7 @@
 """Job lifecycle against real Postgres: claims, retries, the sweeper."""
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -550,3 +551,101 @@ async def test_expired_idempotency_keys_are_free_and_purged(
 
     await expire_all_keys(engine)
     assert (await jobs.sweep(uow_factory, publisher)).keys_purged == 1
+
+
+# --- The sweeper holds one job's lock at a time ----------------------------------
+
+
+@dataclass
+class ClaimingPublisher(FakePublisher):
+    """Workers are fast: each job is claimed while the next is being published."""
+
+    uow_factory: SqlUnitOfWorkFactory | None = None
+    claimed: list[UUID] = field(default_factory=list)
+
+    async def publish(self, job: ImportJob) -> None:
+        if self.uow_factory is not None and self.published:
+            previous = self.published[-1].id
+            async with asyncio.timeout(3):  # blocked while the sweeper has its lock
+                if await jobs.claim(self.uow_factory, previous, lease=LEASE):
+                    self.claimed.append(previous)
+        await super().publish(job)
+
+
+async def make_jobs(
+    uow_factory: SqlUnitOfWorkFactory,
+    engine: AsyncEngine,
+    count: int,
+    status: JobStatus,
+) -> list[UUID]:
+    """``count`` parse jobs, long due for the sweeper, with no message."""
+    offline = FakePublisher(down=True)
+    ids = []
+    for n in range(count):
+        data = NOTES + str(n).encode()
+        result = await submit(uow_factory, MemoryStorage(), offline, data=data)
+        assert result.job is not None
+        ids.append(result.job.id)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE import_jobs SET status = :status,"
+                " available_at = now() - interval '1 hour',"
+                " updated_at = now() - interval '1 hour'"
+            ),
+            {"status": status.value},
+        )
+    return ids
+
+
+@pytest.mark.parametrize("status", [JobStatus.PENDING, JobStatus.QUEUED])
+async def test_a_swept_job_can_be_claimed_before_the_batch_ends(
+    uow_factory: SqlUnitOfWorkFactory, engine: AsyncEngine, status: JobStatus
+) -> None:
+    ids = await make_jobs(uow_factory, engine, 4, status)
+    publisher = ClaimingPublisher(uow_factory=uow_factory)
+
+    swept = await jobs.sweep(uow_factory, publisher)
+
+    assert swept.published + swept.requeued == 4
+    assert len(publisher.claimed) == 3  # all but the last, during the sweep
+    assert {j.id for j in publisher.published} == set(ids)
+
+
+@pytest.mark.parametrize("status", [JobStatus.PENDING, JobStatus.QUEUED])
+async def test_two_sweepers_publish_each_job_once(
+    uow_factory: SqlUnitOfWorkFactory, engine: AsyncEngine, status: JobStatus
+) -> None:
+    class SlowPublisher(FakePublisher):
+        async def publish(self, job: ImportJob) -> None:
+            await asyncio.sleep(0.02)  # let the other sweeper in
+            await super().publish(job)
+
+    ids = await make_jobs(uow_factory, engine, 6, status)
+    publisher = SlowPublisher()
+
+    await asyncio.gather(*(jobs.sweep(uow_factory, publisher) for _ in range(2)))
+
+    assert sorted(j.id for j in publisher.published) == sorted(ids)
+
+
+@pytest.mark.parametrize("status", [JobStatus.PENDING, JobStatus.QUEUED])
+async def test_a_sweeper_crash_after_a_publish_loses_no_job(
+    uow_factory: SqlUnitOfWorkFactory, engine: AsyncEngine, status: JobStatus
+) -> None:
+    class CrashingPublisher(FakePublisher):
+        async def publish(self, job: ImportJob) -> None:
+            await super().publish(job)
+            if len(self.published) == 2:
+                raise RuntimeError("the sweeper died")
+
+    ids = await make_jobs(uow_factory, engine, 3, status)
+    crashing = CrashingPublisher()
+    with pytest.raises(RuntimeError, match="sweeper died"):
+        await jobs.sweep(uow_factory, crashing)
+
+    # The first job is done. The second was sent but not marked, so it goes
+    # again (a harmless duplicate) with the third.
+    after = FakePublisher(published=crashing.published[:1])
+    await jobs.sweep(uow_factory, after)
+    assert sorted(j.id for j in after.published) == sorted(ids)
