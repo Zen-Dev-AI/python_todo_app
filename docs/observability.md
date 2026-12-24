@@ -91,15 +91,9 @@ The worker starts (66.5 ms) before the API has marked the job `queued`
    copies the current `contextvars` context *once*, on its first call, and
    reuses that copy after. Our worker keeps one `Runner` per process, so
    later tasks saw the first task's structlog context and trace parent. The
-   fix is `runner.run(coro, context=contextvars.copy_context())`. A plain
-   Python check shows it:
-
-   ```python
-   r = asyncio.Runner()
-   for job in ("job-1", "job-2"):
-       var.set(job)
-       print(r.run(read_var()))  # job-1, job-1  (without context=)
-   ```
+   worker now creates each task on the loop itself, which copies the context
+   every time. The code and a small example are in the
+   [worker README](../src/todo_app/entrypoints/worker/README.md#a-fresh-context-for-every-job).
 
    `tests/integration/test_worker.py::test_each_run_sees_the_callers_contextvars`
    keeps it fixed.

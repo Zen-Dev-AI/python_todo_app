@@ -429,8 +429,9 @@ way, with no shared volume.
   that one, S3 reports a missing object as `403`, not `404`). And two lifecycle rules, for
   what a killed process can't clean up: abort incomplete multipart uploads after a day, and
   expire `tmp/` after a day (a file is there only during its own upload request).
-- **Still possible:** a process killed between the move and the commit leaves a file under
-  `documents/` that no row points to, on either backend. It is never read, only stored.
+- **Still possible:** if the process is killed, or the database fails, between the move and
+  the commit, a file stays under `documents/` that no row points to, on either backend. It is
+  never read, only stored.
 
 **Page limit.** A PDF over 50 pages (`TODO_MAX_DOCUMENT_PAGES`) ends its job `dead` on the
 first attempt with `document_too_many_pages`. The parse worker checks it, not the API: the

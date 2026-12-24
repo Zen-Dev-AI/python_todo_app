@@ -24,8 +24,6 @@ ROOT = Path(__file__).resolve().parents[1]
 # language, or none, counts as code, so a new one can't slip through unchecked.
 NOT_CODE = {"sh", "powershell", "text", "mermaid", "promql", "logql"}
 MAX_INDENT = 40
-# Moved in the next steps of the docs reorganization; then this goes away.
-LEGACY = ("docs/python/", "docs/observability.md")
 
 _FENCE = re.compile(r"^(?P<indent>\s*)(?P<ticks>`{3,})(?P<lang>[\w-]*)\s*$")
 _SOURCE = re.compile(r"^From `(?P<path>[^`]+)`.*:$")
@@ -190,8 +188,6 @@ def check(root: Path, files: set[str]) -> list[str]:
 
     problems: list[tuple[str, int, str]] = []
     for name, page in pages.items():
-        if name.startswith(LEGACY):
-            continue
         if page.unclosed is not None:
             problems.append((name, page.unclosed, "this code block is never closed"))
         problems.extend(
@@ -203,8 +199,6 @@ def check(root: Path, files: set[str]) -> list[str]:
         problems.extend((name, *p) for p in _check_links(name, page, pages, places))
 
     for name in files:
-        if name.startswith(LEGACY):
-            continue
         try:
             text = (root / name).read_text(encoding="utf-8")
         except UnicodeDecodeError:

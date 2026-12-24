@@ -9,3 +9,5 @@ dist
 data
 loadtest
 docs
+concepts
+src/**/README.md
