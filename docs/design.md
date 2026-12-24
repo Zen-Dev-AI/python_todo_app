@@ -429,9 +429,18 @@ way, with no shared volume.
   that one, S3 reports a missing object as `403`, not `404`). And two lifecycle rules, for
   what a killed process can't clean up: abort incomplete multipart uploads after a day, and
   expire `tmp/` after a day (a file is there only during its own upload request).
-- **Still possible:** if the process is killed, or the database fails, between the move and
-  the commit, a file stays under `documents/` that no row points to, on either backend. It is
-  never read, only stored.
+- **If the transaction after the move fails** or is cancelled before its commit starts, the
+  API deletes the moved file and answers with the original error. Once the commit has
+  started, it keeps the file, even if the commit fails: when the connection drops during
+  `COMMIT`, Postgres may have committed anyway, and a row without its file is worse than a
+  file without a row. Asking Postgres afterwards wouldn't settle it: it is probably still
+  unreachable, and "no such row" could mean "not committed yet". The kept file is logged as
+  `upload_kept_after_failed_commit`. If the commit did succeed, the sweeper publishes the
+  job, and a client that retries gets the same document.
+- **Still possible:** a file under `documents/` that no row points to, on either backend. It
+  takes a process killed between the move and the commit, a commit that failed after it
+  started, or a clean-up that failed too (the storage is down, or a request was cancelled
+  while deleting a duplicate's copy). The file is never read, only stored.
 
 **Page limit.** A PDF over 50 pages (`TODO_MAX_DOCUMENT_PAGES`) ends its job `dead` on the
 first attempt with `document_too_many_pages`. The parse worker checks it, not the API: the

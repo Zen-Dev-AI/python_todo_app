@@ -35,7 +35,8 @@ The client asks for `/v1/jobs/<id>` until it says `succeeded`, then finds the ta
 | --------------- | ------------------------------- | ------------------------------------------------------------------ |
 | 1               | The file is too large           | `413`, and reading stops                                           |
 | 4               | Saving or moving the file fails | Whatever was stored is deleted, also if the request is cancelled   |
-| 4               | The database is down            | `503`. The file stays in storage with no row pointing to it: a known gap |
+| 4               | The database is down            | `503`, and the stored file is deleted                              |
+| 5               | The commit gets no answer       | The file is kept, because the document may have been saved         |
 | 5               | Redis is down                   | Still `202`: the job stays `pending`, and the sweeper sends it     |
 | 6               | Redis loses the message         | The sweeper notices one is missing and sends it again              |
 | 6               | The message arrives twice       | Only one claim succeeds                                            |
