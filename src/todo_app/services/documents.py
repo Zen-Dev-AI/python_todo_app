@@ -166,37 +166,65 @@ async def submit_document(
         # Both: a move may have copied the file before it failed.
         await _discard(storage, tmp_key, document.storage_key)
         raise
-    async with uow_factory() as uow:
-        created = await uow.documents.add(document)
-        if created:
-            await uow.jobs.add(job)
-            await uow.commit()
-        else:
-            existing = await uow.documents.get_by_hash(owner_id, sha256)
+    submission = await _record(uow_factory, storage, document, job)
+
+    if not submission.created and not submission.reparsed:  # drop the copy
+        await storage.delete(document.storage_key)
+        log.info("document_deduplicated", document_id=str(submission.document.id))
+        return submission
+    assert submission.job is not None
+    await jobs.publish(uow_factory, publisher, submission.job)
+    ids = {
+        "document_id": str(submission.document.id),
+        "job_id": str(submission.job.id),
+    }
+    if submission.reparsed:
+        log.info("document_reparsed", **ids)
+    else:
+        log.info("document_submitted", **ids, size=size)
+    return submission
+
+
+async def _record(
+    uow_factory: UnitOfWorkFactory,
+    storage: FileStorage,
+    document: Document,
+    job: ImportJob,
+) -> Submission:
+    """The upload's transaction: save the document and its job, or find the
+    document this file already has. If it fails before the commit, the file at
+    ``document.storage_key`` is deleted.
+    """
+    commit_started = False  # of a transaction that inserts a row for our file
+    try:
+        async with uow_factory() as uow:
+            if await uow.documents.add(document):
+                await uow.jobs.add(job)
+                commit_started = True
+                await uow.commit()
+                return Submission(document, job, created=True)
+            existing = await uow.documents.get_by_hash(
+                document.owner_id, document.sha256
+            )
             assert existing is not None
             latest = await uow.jobs.latest_for_document(existing.id)
             if latest is None or latest.status is JobStatus.DEAD:
-                job, latest = await _reparse(
+                return await _reparse(
                     uow, storage, existing, upload_key=document.storage_key, job=job
                 )
-
-    if not created:
-        if job.document_id != existing.id:  # not re-parsed: drop the copy
-            await storage.delete(document.storage_key)
-            log.info("document_deduplicated", document_id=str(existing.id))
             return Submission(existing, latest, created=False)
-        await jobs.publish(uow_factory, publisher, job)
-        log.info("document_reparsed", document_id=str(existing.id), job_id=str(job.id))
-        return Submission(existing, job, created=False, reparsed=True)
-
-    await jobs.publish(uow_factory, publisher, job)
-    log.info(
-        "document_submitted",
-        document_id=str(document.id),
-        job_id=str(job.id),
-        size=size,
-    )
-    return Submission(document, job, created=True)
+    except BaseException:  # not Exception: also clean up on cancellation
+        if commit_started:
+            # Postgres may have committed even though we got an error (the
+            # connection dropped before the reply), so a row may point to the
+            # file. Keep it: a stray file only wastes space, while a document
+            # without its file can't be parsed.
+            log.warning("upload_kept_after_failed_commit", key=document.storage_key)
+        else:
+            # No row has this key, so nobody can need the file. Only this
+            # upload's own key: never the existing document's.
+            await _discard(storage, document.storage_key)
+        raise
 
 
 async def _discard(storage: FileStorage, *keys: str) -> None:
@@ -222,31 +250,28 @@ async def _reparse(
     *,
     upload_key: str,
     job: ImportJob,
-) -> tuple[ImportJob, ImportJob | None]:
+) -> Submission:
     """The same file again, and its last parse is dead: parse it again.
 
     The rule: uploading a document whose latest parse job is ``dead`` (or
     missing) starts a new parse job; while one is pending, queued, running or
     succeeded, the upload just returns it. The fresh upload's bytes replace
     the stored file (identical, same SHA-256), which also repairs a document
-    whose file was lost. Returns (job, latest): ``job.document_id`` is the
-    existing document's only if a new job was created.
+    whose file was lost.
     """
     reparse = replace(job, document_id=existing.id)
     # Restore the file before the job can be claimed. The transaction is open
-    # meanwhile; the storage's own deadline bounds that.
-    try:
-        await storage.move(upload_key, existing.storage_key)
-    except BaseException:
-        await _discard(storage, upload_key)  # never the existing document's file
-        raise
+    # meanwhile; the storage's own deadline bounds that. If anything here fails,
+    # the caller discards ``upload_key``.
+    await storage.move(upload_key, existing.storage_key)
     try:
         await uow.jobs.add(reparse)
     except ParseAlreadyActiveError:
         # A concurrent upload of the same file won: return its job.
-        return job, await uow.jobs.latest_for_document(existing.id)
+        latest = await uow.jobs.latest_for_document(existing.id)
+        return Submission(existing, latest, created=False)
     await uow.commit()
-    return reparse, reparse
+    return Submission(existing, reparse, created=False, reparsed=True)
 
 
 async def get_document(

@@ -1,14 +1,18 @@
 """Choosing the storage backend, and what a failed upload leaves behind."""
 
+import asyncio
 from datetime import timedelta
 from pathlib import Path
+from typing import Self
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import CapturingLogger
 
 from tests.conftest import chunks_of
 from tests.fakes import FakePublisher, MemoryStorage
+from todo_app.adapters.db.session import SqlUnitOfWork
 from todo_app.adapters.storage.factory import build_storage
 from todo_app.adapters.storage.local import LocalFileStorage
 from todo_app.adapters.storage.s3 import S3FileStorage
@@ -21,7 +25,7 @@ from todo_app.domain.errors import (
 )
 from todo_app.entrypoints.api.errors import status_for
 from todo_app.services import documents
-from todo_app.services.ports import UnitOfWork
+from todo_app.services.ports import FileStorage, UnitOfWork, UnitOfWorkFactory
 
 
 def test_local_storage_is_the_default(tmp_path: Path) -> None:
@@ -64,9 +68,11 @@ class UndeletableStorage(MemoryStorage):
         raise DependencyUnavailableError("down")
 
 
-async def submit(storage: MemoryStorage, data: bytes) -> None:
+async def submit(
+    storage: FileStorage, data: bytes, uow_factory: UnitOfWorkFactory | None = None
+) -> None:
     await documents.submit_document(
-        NoDatabase(),
+        uow_factory or NoDatabase(),
         storage,
         FakePublisher(),
         owner_id="alice",
@@ -97,3 +103,52 @@ async def test_a_failed_cleanup_does_not_hide_the_cause(
     with pytest.raises(UnsupportedDocumentError):
         await submit(UndeletableStorage(), b"\x00 not markdown")
     assert [call.args for call in log.calls] == [("upload_cleanup_failed",)]
+
+
+class DownUow(SqlUnitOfWork):
+    """Postgres is down: the transaction can't even start."""
+
+    async def __aenter__(self) -> Self:
+        raise DependencyUnavailableError("database unavailable")
+
+
+class HangingUow(SqlUnitOfWork):
+    """Waits for a connection until the request is cancelled."""
+
+    def __init__(self, entered: asyncio.Event) -> None:
+        super().__init__(async_sessionmaker())
+        self.entered = entered
+
+    async def __aenter__(self) -> Self:
+        self.entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("not cancelled")
+
+
+def stored_files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file()]
+
+
+@pytest.mark.anyio
+async def test_a_database_outage_leaves_no_files(tmp_path: Path) -> None:
+    with pytest.raises(DependencyUnavailableError, match="database unavailable"):
+        await submit(
+            LocalFileStorage(tmp_path),
+            b"- [ ] x",
+            lambda: DownUow(async_sessionmaker()),
+        )
+    assert stored_files(tmp_path) == []
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_transaction_leaves_no_files(tmp_path: Path) -> None:
+    entered = asyncio.Event()
+    upload = asyncio.create_task(
+        submit(LocalFileStorage(tmp_path), b"- [ ] x", lambda: HangingUow(entered))
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    assert len(stored_files(tmp_path)) == 1  # already moved
+    upload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await upload
+    assert stored_files(tmp_path) == []
