@@ -6,8 +6,8 @@ A Python service where "todo" is a simple domain and the learning is in how it's
 Tasks come from three places: the API, uploaded documents (action items extracted) and
 external APIs (GitHub issues). Imports and syncs run as background jobs.
 
-Design: [design.md](design.md). Goals: the
-[Python proficiency checklist](../../zen_dev_projects_planning/topics/learning/python-proficiency.md).
+Design: [design.md](design.md). Goals: the Python proficiency
+checklist in the `zen_dev_projects_planning` notes (a separate repo).
 
 ## Scope
 

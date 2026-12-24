@@ -68,7 +68,7 @@ flowchart LR
 about FastAPI, Celery or SQLAlchemy. Entry points (HTTP routes, Celery tasks, CLI) are thin:
 they parse input, call a service inside a Unit of Work and map the result.
 
-```
+```text
 src/todo_app/
   domain/        entities, value objects, domain errors
   services/      use cases; depend on ports (Protocols) + UnitOfWork

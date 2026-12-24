@@ -1,6 +1,6 @@
 """Run every check the project requires before a change is done.
 
-uv run scripts/check.py           # format check, lint, types, tests + coverage
+uv run scripts/check.py           # format, lint, docs, types, tests + coverage
 uv run scripts/check.py --fast    # skip the integration tests (no Docker)
 """
 
@@ -13,6 +13,7 @@ PYTEST = ["coverage", "run", "-m", "pytest", "-q"]
 STEPS: list[tuple[str, list[str]]] = [
     ("format", ["ruff", "format", "--check", "."]),
     ("lint", ["ruff", "check", "."]),
+    ("docs", ["python", "scripts/check_docs.py"]),
     ("types", ["ty", "check"]),
     ("tests", [*PYTEST, "-m", "not integration"] if FAST else PYTEST),
 ]

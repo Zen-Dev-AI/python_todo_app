@@ -4,6 +4,7 @@ Extract action items (title, assignee, due date) from meeting notes and other
 plain text or Markdown. Rule-based, deterministic, no dependencies.
 
 ```python
+# illustration: notes in, action items out
 from datetime import date
 from action_items import extract
 
